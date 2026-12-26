@@ -253,6 +253,9 @@ public:
 
     double frame_duration_seconds { 1.0 / 30.0 };
 
+    bool waitForClock(std::chrono::milliseconds) override { return at_clock; }
+    bool at_clock { true };
+
 private:
     CVPixelBufferRef          m_buffer { nullptr };
     video::VideoTextureFrame  m_frame {};
@@ -973,6 +976,26 @@ TEST_F(MetalVideoTexture, ASuspendedVideoComesBackOnTheFrameOfTheClock)
     }
     EXPECT_NEAR(brightest, expected, media::kBarWidth + 2)
         << "the frame shown is number " << media::LongGopFrameOfColumn(brightest);
+}
+
+// A video that does not get back to the clock in time may show the head of its clip, which a
+// poster of the paused scene must not. It counts until those textures are gone.
+TEST_F(MetalVideoTexture, SaysWhenAVideoThatWasSuspendedIsNotAtTheClock)
+{
+    auto source = std::make_shared<FakeVideoSource>();
+    source->produce(120, 128, 128);
+    std::string error;
+    for (const bool at_clock : { true, false, true }) {
+        SCOPED_TRACE(at_clock);
+        source->at_clock = at_clock;
+        ASSERT_TRUE(textures->prepareForTests("video", source, &error)) << error;
+        textures->setSuspended({ "video" });
+        ASSERT_TRUE(textures->prepare(scene, { "video" }, &error)) << error;
+        EXPECT_EQ(textures->onClock(), at_clock);
+        textures->closeHeld();
+        textures->release();
+        EXPECT_TRUE(textures->onClock());
+    }
 }
 
 TEST(MetalVideoTextureRejection, AcceptsAPlainVideoTextureAndRejectsASpriteSheet)

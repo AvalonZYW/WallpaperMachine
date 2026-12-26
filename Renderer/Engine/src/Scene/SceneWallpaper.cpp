@@ -1024,6 +1024,25 @@ private:
         m_render_init_info->bind_poster_wake({});
     }
 
+    /// Compiles the scene's graph at the raster size the scene has. Returns why that failed,
+    /// and nothing when it did not.
+    std::optional<std::string> compileGraph() {
+        auto graph = sceneToRenderGraph(*m_scene);
+        if (graph == nullptr || ! m_render->compileRenderGraph(*m_scene, *graph)) {
+            std::string reason = m_render->lastError();
+            if (reason.empty() && graph == nullptr) reason = "the scene produced no render graph";
+            return reason;
+        }
+        m_rg = std::move(graph);
+        m_render->SetWallpaperScalingMode(m_scaling_mode);
+        m_render->SetWallpaperScalingFactor(m_scaling_factor);
+        m_render->SetWallpaperFraming(m_framing);
+        m_render->SetWallpaperHorizontalFlip(m_mirror);
+        if (m_fill_explicit) m_render->UpdateCameraFillMode(*m_scene, m_fill_mode);
+        m_render->SetVideoPlaybackRate(m_speed);
+        return std::nullopt;
+    }
+
     bool rebuildRenderGraph() {
         if (m_scene == nullptr) return true;
         if (! m_render->hasBackend()) {
@@ -1044,21 +1063,11 @@ private:
         // Targets are allocated once, at the size they will keep.
         m_scene->render_scale = m_render_scale;
         m_scene->resolution   = CurrentSceneResolution();
-        auto graph            = sceneToRenderGraph(*m_scene);
-        if (graph == nullptr || ! m_render->compileRenderGraph(*m_scene, *graph)) {
-            std::string reason = m_render->lastError();
-            if (reason.empty() && graph == nullptr) reason = "the scene produced no render graph";
-            holdFailedScene(SceneFailureStage::Compile, std::move(reason));
+        if (auto failure = compileGraph()) {
+            holdFailedScene(SceneFailureStage::Compile, std::move(*failure));
             return false;
         }
-        m_rg = std::move(graph);
         main_handler.setQualityInForce(*m_scene);
-        m_render->SetWallpaperScalingMode(m_scaling_mode);
-        m_render->SetWallpaperScalingFactor(m_scaling_factor);
-        m_render->SetWallpaperFraming(m_framing);
-        m_render->SetWallpaperHorizontalFlip(m_mirror);
-        if (m_fill_explicit) m_render->UpdateCameraFillMode(*m_scene, m_fill_mode);
-        m_render->SetVideoPlaybackRate(m_speed);
         if (m_scene->runtime != nullptr) {
             (void)m_scene->runtime->ConsumeSceneGraphMutationFlag();
             (void)m_scene->runtime->ConsumeRenderTargetResizeFlag();
@@ -1319,17 +1328,26 @@ private:
 
     /// Serves a poster of a scene whose graph was let go of: it is drawn once where it stands,
     /// for the poster alone, and let go of again. The layer keeps its picture, and the scene
-    /// resumes as if nobody had asked.
+    /// resumes as if nobody had asked, also when this fails: a still that cannot be made is no
+    /// reason to stop the scene, and the resume tries on its own.
     void servePosterWhileReleased() {
-        if (! renderInited() || ! m_render->BeginPosterWhileReleased()) return;
-        const bool built = restoreSuspendedGraph();
-        if (built && m_render->DrawPosterWhileReleased(*m_scene)) {
+        if (! renderInited() || ! posterPending()) return;
+        if (! m_render->BeginPosterWhileReleased()) return;
+        const auto failure = compileGraph();
+        if (! failure && m_render->DrawPosterWhileReleased(*m_scene)) {
             servePoster();
         } else {
-            LOG_ERROR("desktop poster export failed: %s", m_render->lastError().c_str());
+            LOG_ERROR("desktop poster export failed: %s",
+                      (failure ? *failure : m_render->lastError()).c_str());
         }
         m_render->EndPosterWhileReleased(*m_scene);
-        if (built) noteGraphReleased();
+        noteGraphReleased();
+    }
+
+    /// Whether the host still waits for a poster. One answer serves every request before it, and
+    /// each of them woke this thread.
+    bool posterPending() const {
+        return ! m_render_init_info->poster_pending || m_render_init_info->poster_pending();
     }
 
     /// Serves a poster from the last frame drawn.
@@ -1428,15 +1446,12 @@ private:
         m_render_scale = static_cast<float>(
             std::clamp(static_cast<double>(value), render::kMinRenderScale, 1.0));
         if (m_scene == nullptr) return;
+        // Without a compiled graph there is nothing to resize. The next build allocates at the
+        // new values, and until then the scene has those of the picture on the layer.
+        if (m_rg == nullptr || m_render_blocked || ! renderInited()) return;
         // The raster choice is re-read here too, so a host that changed it only has to send the
         // scale again.
         const SceneResolution resolution = CurrentSceneResolution();
-        if (m_rg == nullptr || m_render_blocked || ! renderInited()) {
-            // Nothing compiled to resize: the next build allocates at these values.
-            m_scene->render_scale = m_render_scale;
-            m_scene->resolution   = resolution;
-            return;
-        }
         if (! m_render->ApplyRenderScale(*m_scene, *m_rg, m_render_scale, resolution)) {
             // The graph was dropped to be compiled again and that failed: build it again rather
             // than leave nothing to present.

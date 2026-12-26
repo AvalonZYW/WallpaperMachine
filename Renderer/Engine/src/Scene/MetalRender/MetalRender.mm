@@ -2989,6 +2989,8 @@ struct MetalRender::Impl
         std::unordered_map<std::string, id<MTLTexture>> targets;
         std::unordered_map<std::string, id<MTLTexture>> ms_targets;
         HeldSheets                                      sheets;
+        std::unordered_set<std::string>                 images;
+        std::set<std::string>                           videos;
     };
     /// Set while a scene that was let go of is drawn for a poster: what it resumes from, which
     /// that drawing must not change.
@@ -5770,7 +5772,8 @@ bool MetalRender::Impl::setContinuationAside()
     if (! inited || graph_ready) return false;
     id<MTLCommandBuffer> command = [queue commandBuffer];
     if (command == nil) return fail("a Metal command buffer could not be created");
-    Continuation original { held_targets, held_ms_targets, held_sheets };
+    Continuation original { held_targets, held_ms_targets, held_sheets, suspended_images,
+                            video.suspended() };
     if (! copyHeldPictures(held_targets, command) || ! copyHeldPictures(held_ms_targets, command)) {
         held_targets    = std::move(original.targets);
         held_ms_targets = std::move(original.ms_targets);
@@ -5785,8 +5788,13 @@ void MetalRender::Impl::putContinuationBack(const Scene& scene)
 {
     if (! set_aside) return;
     poster.waitUntilDelivered();
-    // False only for a graph that did not compile, which has nothing to let go of.
-    (void)releaseForSuspension(scene);
+    if (! releaseForSuspension(scene)) {
+        // The graph did not compile. What it had made until then goes too, and what the resume
+        // loads ahead and waits for is still what the original graph used.
+        releaseGraph();
+        suspended_images = std::move(set_aside->images);
+        video.setSuspended(std::move(set_aside->videos));
+    }
     held_targets    = std::move(set_aside->targets);
     held_ms_targets = std::move(set_aside->ms_targets);
     held_sheets     = std::move(set_aside->sheets);
@@ -11224,6 +11232,9 @@ bool MetalRender::DrawPosterWhileReleased(Scene& scene)
                                   (__bridge const void*)pImpl->scene_output_target)) {
         pImpl->frame_drawn = true;
         return true;
+    }
+    if (! pImpl->video.onClock()) {
+        return pImpl->fail("a video did not get back to the picture the scene stopped on");
     }
     // Nothing moves on for a frame that is not shown: the sheets show where they stand, and
     // what a script asked for is still there for the frame that is.

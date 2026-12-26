@@ -196,12 +196,13 @@ bool ClockedVideoSource::waitForClock(std::chrono::milliseconds limit)
         std::unique_lock lock(m_mutex);
         const double desired = currentDesiredAbsoluteLocked();
         const auto   arrived = [&] { return displayFrameIsLastDueLocked(desired); };
+        if (endedLocked()) return false;
         if (arrived()) return true;
         if (std::chrono::steady_clock::now() >= deadline) return false;
         const bool woken = m_condition.wait_until(lock, deadline, [&] {
             return endedLocked() || nextFrameIsDueLocked(desired) || arrived();
         });
-        if (!woken || endedLocked()) return false;
+        if (!woken) return false;
     }
     return false;
 }

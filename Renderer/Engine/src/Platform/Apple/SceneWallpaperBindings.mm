@@ -310,15 +310,17 @@ public:
     bool wants()
     {
         std::lock_guard guard(m_state_lock);
-        if (! m_demand.open()) return false;
-        const uint64_t ticket = m_demand.newest();
-        const PosterTime now  = m_now();
-        if (const auto last = m_ledger.newest_start_for(ticket)) {
-            // already handed to a capture: only a retry after the window
-            if (now - *last < kPosterRetryWindow) return false;
-        }
-        m_ledger.enter(ticket, m_demand.text(), now);
+        const PosterTime now = m_now();
+        if (! dueLocked(now)) return false;
+        m_ledger.enter(m_demand.newest(), m_demand.text(), now);
         return true;
+    }
+
+    // What `wants` would answer, without handing the request to a capture.
+    bool pending()
+    {
+        std::lock_guard guard(m_state_lock);
+        return dueLocked(m_now());
     }
 
     void ready(std::span<const uint8_t> pixels, uint32_t width, uint32_t height, bool bgra)
@@ -365,6 +367,14 @@ public:
     }
 
 private:
+    bool dueLocked(PosterTime now) const
+    {
+        if (! m_demand.open()) return false;
+        // already handed to a capture: only a retry after the window
+        const auto last = m_ledger.newest_start_for(m_demand.newest());
+        return ! last || now - *last >= kPosterRetryWindow;
+    }
+
     // The oldest capture whose request is still unanswered becomes the answered one.
     std::optional<std::string> creditOldestCapture()
     {
@@ -427,7 +437,8 @@ wallpaper::RenderInitInfo make_surface_info(void* layer, uint32_t width, uint32_
         (__bridge CAMetalLayer*)layer, [NSNotificationCenter defaultCenter],
         [] { return std::chrono::steady_clock::now(); });
     mailbox->start();
-    info.wants_poster = [mailbox] { return mailbox->wants(); };
+    info.wants_poster   = [mailbox] { return mailbox->wants(); };
+    info.poster_pending = [mailbox] { return mailbox->pending(); };
     info.poster_ready = [mailbox](std::span<const uint8_t> pixels, uint32_t w, uint32_t h,
                                   bool bgra) { mailbox->ready(pixels, w, h, bgra); };
     info.bind_poster_wake = [mailbox](std::function<void()> hook) {

@@ -197,7 +197,9 @@ public:
     /// because the scene never clears it), and the end lets go of the graph again, so that the
     /// picture on the layer and the frame the scene resumes with are those of a scene no poster
     /// was asked of. False from the first when there is no released scene or no memory for the
-    /// copies; nothing has changed then. The end waits until the poster has reached the host.
+    /// copies; nothing has changed then. False from the second when the frame cannot be drawn, or
+    /// would show a video somewhere else than where the scene stopped. The end waits until the
+    /// poster has reached the host.
     bool BeginPosterWhileReleased();
     bool DrawPosterWhileReleased(Scene& scene);
     void EndPosterWhileReleased(Scene& scene);

@@ -1757,7 +1757,10 @@ Compatibility drawable is therefore only ever rendered to, never read back. A sc
 [let go of its memory](#what-a-paused-scene-keeps) is built again for the request and drawn once
 where it stands, on copies of the pictures it goes on from and without a drawable, and lets go
 again when the poster has reached the host. The layer keeps its picture, and the scene resumes as
-if nobody had asked.
+if nobody had asked. The scene is drawn at the render scale of the picture on the layer, but a
+property changed since the pause already shows, and a scene that samples its previous frame is one
+step further on. When the graph cannot be built, or a video does not get back to its frame in
+time, the request waits for the resume; neither stops the scene or is reported as a failure.
 
 Where the picture sits is one layout shared by both backends, the pointer mapping and
 the posters. The scaling mode and the scale factor decide how large the picture is;

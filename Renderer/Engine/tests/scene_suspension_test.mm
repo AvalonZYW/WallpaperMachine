@@ -10,6 +10,9 @@
 
 #include "Interface/IImageParser.h"
 #include "MetalRender/MetalRender.hpp"
+#include "RenderCommon/SceneToRenderGraph.hpp"
+#include "RenderGraph/RenderGraph.hpp"
+#include "Scene/Scene.h"
 #include "Scene/MetalRender/ImageDecodeAhead.hpp"
 #include "Scene/MetalRender/MetalSharedImages.hpp"
 #include "support/gpu_scene.hpp"
@@ -19,12 +22,14 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace
@@ -258,6 +263,37 @@ TEST(SceneSuspension, APictureOfASuspendedSceneIsTheOneItStoppedOn)
     }
 }
 
+// A picture that fails half way, here because the scene's own pictures cannot be read, leaves
+// nothing of the attempt behind, and the scene goes on as if nobody had asked.
+TEST(SceneSuspension, APictureThatCannotBeDrawnLeavesNothingBehind)
+{
+    WE_SKIP_WITHOUT_METAL();
+    ScenePackage package;
+    MakeEchoScene(package);
+    const auto plain = Play(package, {}, [](GpuScene&) { return true; });
+    const auto asked = Play(package, {}, [](GpuScene& scene) {
+        if (! scene.Suspend()) return false;
+        auto&          render   = scene.renderer();
+        const uint64_t targets  = render.RenderTargetBytes();
+        const uint64_t geometry = render.GeometryBufferBytes();
+        const uint64_t pictures = SharedImageCache::shared().liveBytes();
+
+        auto parser = std::exchange(scene.scene().imageParser, nullptr);
+        EXPECT_TRUE(render.BeginPosterWhileReleased());
+        auto graph = wallpaper::sceneToRenderGraph(scene.scene());
+        EXPECT_FALSE(render.compileRenderGraph(scene.scene(), *graph));
+        EXPECT_GT(render.RenderTargetBytes(), targets) << "it failed before it had made anything";
+        render.EndPosterWhileReleased(scene.scene());
+        scene.scene().imageParser = std::move(parser);
+
+        EXPECT_EQ(render.RenderTargetBytes(), targets);
+        EXPECT_EQ(render.GeometryBufferBytes(), geometry);
+        EXPECT_EQ(SharedImageCache::shared().liveBytes(), pictures);
+        return scene.Resume();
+    });
+    ExpectSameFrames(asked, plain);
+}
+
 INSTANTIATE_TEST_SUITE_P(Scenes, SceneSuspensionHistory,
                          ::testing::Values(HistoryCase { "Echo", &MakeEchoScene, 0 },
                                            HistoryCase { "Trail", &MakeTrailScene, 0 },
@@ -281,6 +317,7 @@ public:
         {
             std::scoped_lock lock(mutex_);
             ++parses_[name];
+            parsed_.notify_all();
         }
         --running_;
         if (name == "broken") return nullptr;
@@ -302,10 +339,20 @@ public:
         for (const auto& [name, count] : parses_) total += count;
         return total;
     }
+    bool WaitForTotal(int count)
+    {
+        std::unique_lock lock(mutex_);
+        return parsed_.wait_for(lock, 10s, [&] {
+            int total = 0;
+            for (const auto& [name, parses] : parses_) total += parses;
+            return total >= count;
+        });
+    }
     int MostAtOnce() const { return most_at_once_; }
 
 private:
     std::mutex                 mutex_;
+    std::condition_variable    parsed_;
     std::map<std::string, int> parses_;
     std::atomic<int>           running_ { 0 };
     std::atomic<int>           most_at_once_ { 0 };
@@ -349,11 +396,14 @@ TEST(ImageDecodeAhead, NeverHoldsMorePicturesNobodyTookThanItHasThreads)
 {
     SlowParser       parser;
     ImageDecodeAhead decodes(parser, Names(24), 3);
-    std::this_thread::sleep_for(150ms);
+    ASSERT_TRUE(parser.WaitForTotal(3));
+    // Time enough for a fourth, if one were on its way.
+    std::this_thread::sleep_for(50ms);
     EXPECT_EQ(parser.Total(), 3) << "it decoded on with nobody taking anything";
     EXPECT_LE(parser.MostAtOnce(), 3);
     EXPECT_NE(decodes.take("picture 0"), nullptr);
-    std::this_thread::sleep_for(100ms);
+    ASSERT_TRUE(parser.WaitForTotal(4));
+    std::this_thread::sleep_for(50ms);
     EXPECT_EQ(parser.Total(), 4);
 }
 

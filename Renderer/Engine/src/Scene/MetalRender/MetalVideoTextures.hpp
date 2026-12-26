@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -101,6 +102,14 @@ public:
     /// there, and the next `prepare` that opens one of them again waits (bounded) for the
     /// picture of the scene's clock, so the scene does not come back on the head of the clip.
     void suspend();
+
+    /// Whether the videos `suspend` closed had all reached the scene's clock when `prepare`
+    /// returned. One that had not may still show the head of its clip.
+    [[nodiscard]] bool onClock() const;
+
+    /// The videos the next `prepare` waits for, which a compile that failed has forgotten.
+    [[nodiscard]] const std::set<std::string>& suspended() const;
+    void                                       setSuspended(std::set<std::string> keys);
 
     /// Closes the sources `hold` set aside and `prepare` did not take back, which
     /// are the videos the new graph no longer uses. The compile that follows a

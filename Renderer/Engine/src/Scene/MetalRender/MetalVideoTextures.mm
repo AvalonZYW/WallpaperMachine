@@ -260,6 +260,7 @@ struct MetalVideoTextures::State {
     std::map<std::string, VideoSourceEntry> held;
     /// The videos `suspend` closed, for the compile that brings the scene back.
     std::set<std::string>                   suspended;
+    bool                                    on_clock { true };
     std::map<std::string, VideoConsumerDemand> demand;
     RendererCounters*                       counters { nullptr };
     bool                                    paused { false };
@@ -278,6 +279,7 @@ struct MetalVideoTextures::State {
     /// on a thread of its own.
     void waitForSuspended()
     {
+        on_clock = true;
         const auto deadline = std::chrono::steady_clock::now() + kSuspendedSeekLimit;
         for (const auto& key : suspended) {
             const auto found = sources.find(key);
@@ -286,6 +288,7 @@ struct MetalVideoTextures::State {
                 std::max(deadline - std::chrono::steady_clock::now(),
                          std::chrono::steady_clock::duration::zero()));
             if (! found->second.source->waitForClock(left)) {
+                on_clock = false;
                 LOG_INFO("video texture \"%s\" did not reach the scene's clock in time",
                          key.c_str());
             }
@@ -636,6 +639,7 @@ void MetalVideoTextures::release()
     // is owned by that command buffer's pending block and outlives this call.
     m_state->sources.clear();
     m_state->demand.clear();
+    m_state->on_clock = true;
 }
 
 void MetalVideoTextures::hold()
@@ -670,6 +674,15 @@ void MetalVideoTextures::closeHeld()
 {
     m_state->held.clear();
     m_state->suspended.clear();
+}
+
+bool MetalVideoTextures::onClock() const { return m_state->on_clock; }
+
+const std::set<std::string>& MetalVideoTextures::suspended() const { return m_state->suspended; }
+
+void MetalVideoTextures::setSuspended(std::set<std::string> keys)
+{
+    m_state->suspended = std::move(keys);
 }
 
 bool MetalVideoTextures::owns(const std::string& key) const

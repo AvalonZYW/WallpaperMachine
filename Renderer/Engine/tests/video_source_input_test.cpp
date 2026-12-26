@@ -1051,29 +1051,53 @@ TEST_F(NativePayloads, ReleasingThePayloadBufferKeepsAnOpenSourcePlaying) {
     }
 }
 
+/// Overwrites the compressed data of every sample of `bytes`, the contents of `media`, with noise
+/// from the one numbered `first` on.
+template <class Bytes>
+void BreakSamplesFrom(const std::filesystem::path& media, size_t first, Bytes& bytes) {
+    wm::Error error;
+    auto source = wm::OpenFileByteSource(media.string(), &error);
+    ASSERT_NE(source, nullptr) << wm::Describe(error);
+    auto reader = wm::IsoBmffReader::Open(source, &error);
+    ASSERT_NE(reader, nullptr) << wm::Describe(error);
+    ASSERT_GT(reader->samples().size(), 200u);
+    uint32_t state = 7;
+    for (size_t index = first; index < reader->samples().size(); ++index) {
+        const auto& sample = reader->samples()[index];
+        for (uint32_t offset = 0; offset < sample.size; ++offset) {
+            state = state * 1664525u + 1013904223u;
+            bytes[sample.offset + offset] = static_cast<char>(state >> 24);
+        }
+    }
+}
+
+TEST_F(NativePayloads, AStreamThatBrokeIsNotAtTheClockEvenWhereItsLastPictureIs) {
+    const auto media = project_dir / "broken-early.mp4";
+    ASSERT_TRUE(testing_media::WriteLongGopVideo(media, "broken-early-" + std::to_string(::getpid())));
+    auto bytes = ReadWholeFile(media);
+    ASSERT_NO_FATAL_FAILURE(BreakSamplesFrom(media, 1, bytes));
+    std::string error;
+    auto        source = CreateVideoTextureSource(MakeInlinePayloadImage("broken-early.mp4", bytes), &error);
+    ASSERT_NE(source, nullptr) << error;
+    ASSERT_TRUE(source->prime(&error)) << error;
+    ASSERT_TRUE(source->currentFrame().valid());
+
+    // The clock stays at the picture there is until the decoder has given up.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (source->syncPlayback(VideoPlaybackState {}, &error)) {
+        ASSERT_LT(std::chrono::steady_clock::now(), deadline) << "the decoder never gave up";
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_TRUE(source->currentFrame().valid());
+    EXPECT_FALSE(source->waitForClock(std::chrono::milliseconds(0)));
+}
+
 TEST_F(NativePayloads, AStreamThatBreaksPartWayStopsPlayingAndKeepsItsLastPicture) {
     const auto media = project_dir / "broken.mp4";
     ASSERT_TRUE(testing_media::WriteLongGopVideo(media, "broken-" + std::to_string(::getpid())));
     auto bytes = ReadWholeFile(media);
     ASSERT_FALSE(bytes.empty());
-
-    // Overwrite the compressed data of every sample from the tenth on with noise.
-    {
-        wm::Error error;
-        auto source = wm::OpenFileByteSource(media.string(), &error);
-        ASSERT_NE(source, nullptr) << wm::Describe(error);
-        auto reader = wm::IsoBmffReader::Open(source, &error);
-        ASSERT_NE(reader, nullptr) << wm::Describe(error);
-        ASSERT_GT(reader->samples().size(), 200u);
-        uint32_t state = 7;
-        for (size_t index = 10; index < reader->samples().size(); ++index) {
-            const auto& sample = reader->samples()[index];
-            for (uint32_t offset = 0; offset < sample.size; ++offset) {
-                state = state * 1664525u + 1013904223u;
-                bytes[sample.offset + offset] = static_cast<char>(state >> 24);
-            }
-        }
-    }
+    ASSERT_NO_FATAL_FAILURE(BreakSamplesFrom(media, 10, bytes));
     auto        image = MakeInlinePayloadImage("broken.mp4", bytes);
     std::string error;
     auto        source = CreateVideoTextureSource(image, &error);

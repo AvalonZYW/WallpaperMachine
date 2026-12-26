@@ -162,8 +162,10 @@ it. A web wallpaper the host has suspended (covered, or paused after its first f
 answers from the frame it kept when its view left the window tree, since WebKit does
 not promise a snapshot of a detached view (an edit made while it is paused draws in
 the window first, and the frame is kept again); a page not yet detached is
-snapshotted live. The first ready frame goes to every native desktop of the display
-at once, without visiting them, except on a display with a
+snapshotted live. A scene that let go of its memory while paused
+[draws that frame again](scene-rendering.md#what-a-paused-scene-keeps), so a change made
+since the pause can show in the poster before it shows on screen. The first ready frame goes
+to every native desktop of the display at once, without visiting them, except on a display with a
 [different wallpaper for each desktop](spaces.md), where it goes to the current desktop
 and every other desktop gets the saved poster of its own wallpaper.
 
