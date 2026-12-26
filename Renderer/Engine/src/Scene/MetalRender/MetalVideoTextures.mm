@@ -267,6 +267,12 @@ struct MetalVideoTextures::State {
     std::uint64_t                           conversions_encoded { 0 };
     std::uint64_t                           imports { 0 };
 
+    /// Why a pipeline could not be built, or `otherwise` when building gave no reason.
+    std::string missingPipeline(const char* otherwise) const
+    {
+        return pipeline_error.empty() ? otherwise : pipeline_error;
+    }
+
     /// Waits, up to a limit for all of them together, until the videos `suspend` closed show the
     /// pictures of the scene's clock. Called once all of them are open, because every one seeks
     /// on a thread of its own.
@@ -567,17 +573,14 @@ bool MetalVideoTextures::prepare(Scene&                          scene,
         if (kind == PixelKind::TenBit && ! state.ensureTenBitPipeline(error)) return false;
         const bool is_nv12 = kind == PixelKind::Nv12;
         if (is_nv12 && state.nv12_pipeline == nil) {
-            return SetError(error,
-                            state.pipeline_error.empty()
-                                ? std::string("no NV12 conversion pipeline for video textures")
-                                : state.pipeline_error);
+            return SetError(
+                error, state.missingPipeline("no NV12 conversion pipeline for video textures"));
         }
 
         if (kind == PixelKind::Bgra && frame.needsDisplayTransform() && state.bgra_pipeline == nil) {
-            return SetError(error,
-                            state.pipeline_error.empty()
-                                ? std::string("no BGRA display-transform pipeline for video textures")
-                                : state.pipeline_error);
+            return SetError(
+                error,
+                state.missingPipeline("no BGRA display-transform pipeline for video textures"));
         }
 
         state.sources.emplace(key, std::move(entry));
@@ -783,7 +786,7 @@ bool MetalVideoTextures::beginFrame(Scene& scene, id<MTLCommandBuffer> command, 
                         : nv12                     ? state.nv12_pipeline
                                                    : state.bgra_pipeline;
         if (pipeline == nil) {
-            SetError(error, state.pipeline_error.empty() ? "video conversion pipeline is unavailable" : state.pipeline_error);
+            SetError(error, state.missingPipeline("video conversion pipeline is unavailable"));
             return -1;
         }
         DestinationSlot* slot = nullptr;
