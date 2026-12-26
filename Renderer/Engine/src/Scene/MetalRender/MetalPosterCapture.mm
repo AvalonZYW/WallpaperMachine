@@ -46,6 +46,12 @@ struct MetalPosterCapture::State
     /// has moved on.
     std::atomic<uint64_t> generation { 0 };
     std::atomic<bool>     in_flight { false };
+
+    void Land()
+    {
+        in_flight.store(false, std::memory_order_release);
+        in_flight.notify_all();
+    }
 };
 
 MetalPosterCapture::MetalPosterCapture() : state_(std::make_shared<State>()) {}
@@ -70,12 +76,17 @@ void MetalPosterCapture::invalidate()
     // must not leave the next request answered with `Busy` forever. The handler
     // only clears the flag while its own generation is still current, so this
     // can never release a flag a later capture has taken.
-    state_->in_flight.store(false, std::memory_order_release);
+    state_->Land();
 }
 
 bool MetalPosterCapture::inFlight() const
 {
     return state_->in_flight.load(std::memory_order_acquire);
+}
+
+void MetalPosterCapture::waitUntilDelivered() const
+{
+    state_->in_flight.wait(true, std::memory_order_acquire);
 }
 
 MetalPosterCapture::Outcome MetalPosterCapture::fail(std::string message)
@@ -160,9 +171,7 @@ MetalPosterCapture::Outcome MetalPosterCapture::encodeIfRequested(id<MTLCommandB
         // Metal-owned thread, possibly after the renderer is gone. Only `state`
         // and the texture are touched, and both are kept alive by this block.
         if (completed.status != MTLCommandBufferStatusCompleted) {
-            if (state->generation.load(std::memory_order_acquire) == generation) {
-                state->in_flight.store(false, std::memory_order_release);
-            }
+            if (state->generation.load(std::memory_order_acquire) == generation) state->Land();
             return;
         }
         if (state->generation.load(std::memory_order_acquire) != generation) return;
@@ -215,9 +224,7 @@ MetalPosterCapture::Outcome MetalPosterCapture::encodeIfRequested(id<MTLCommandB
         // the frame that was presented.
         if (ready) ready(std::span<const uint8_t>(pixels.data, pixels.size), width, height,
                          IsBGRA(format));
-        if (state->generation.load(std::memory_order_acquire) == generation) {
-            state->in_flight.store(false, std::memory_order_release);
-        }
+        if (state->generation.load(std::memory_order_acquire) == generation) state->Land();
     }];
 
     return Outcome::Encoded;

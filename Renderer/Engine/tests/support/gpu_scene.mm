@@ -537,6 +537,21 @@ bool GpuScene::Suspend()
 
 bool GpuScene::Resume() { return !impl_->broken && !impl_->released && impl_->CompileGraph(); }
 
+Image GpuScene::PictureWhileSuspended()
+{
+    Impl& impl = *impl_;
+    if (impl.broken || impl.released) return {};
+    if (!impl.render->BeginPosterWhileReleased()) {
+        impl.Fail("nothing was let go of");
+        return {};
+    }
+    Image picture;
+    if (Resume() && impl.render->DrawPosterWhileReleased(*impl.scene)) picture = Picture();
+    impl.render->EndPosterWhileReleased(*impl.scene);
+    impl.graph.reset();
+    return picture;
+}
+
 int GpuScene::RebuildCount() const { return std::max(0, impl_->compiles - 1); }
 
 void GpuScene::Release() { impl_->ReleaseAll(); }

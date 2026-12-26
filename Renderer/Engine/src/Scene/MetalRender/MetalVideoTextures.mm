@@ -267,6 +267,25 @@ struct MetalVideoTextures::State {
     std::uint64_t                           conversions_encoded { 0 };
     std::uint64_t                           imports { 0 };
 
+    /// Waits, up to a limit for all of them together, until the videos `suspend` closed show the
+    /// pictures of the scene's clock. Called once all of them are open, because every one seeks
+    /// on a thread of its own.
+    void waitForSuspended()
+    {
+        const auto deadline = std::chrono::steady_clock::now() + kSuspendedSeekLimit;
+        for (const auto& key : suspended) {
+            const auto found = sources.find(key);
+            if (found == sources.end()) continue;
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::max(deadline - std::chrono::steady_clock::now(),
+                         std::chrono::steady_clock::duration::zero()));
+            if (! found->second.source->waitForClock(left)) {
+                LOG_INFO("video texture \"%s\" did not reach the scene's clock in time",
+                         key.c_str());
+            }
+        }
+    }
+
     /// Entries go before the device objects they were made from.
     ~State()
     {
@@ -564,18 +583,7 @@ bool MetalVideoTextures::prepare(Scene&                          scene,
         state.sources.emplace(key, std::move(entry));
     }
 
-    // Once all of them are open, because every one seeks on a thread of its own.
-    const auto deadline = std::chrono::steady_clock::now() + kSuspendedSeekLimit;
-    for (const auto& key : state.suspended) {
-        const auto found = state.sources.find(key);
-        if (found == state.sources.end()) continue;
-        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-            deadline - std::chrono::steady_clock::now());
-        if (! found->second.source->waitForClock(std::max(left, std::chrono::milliseconds::zero()))) {
-            LOG_INFO("video texture \"%s\" did not reach the scene's clock in time", key.c_str());
-        }
-    }
-
+    state.waitForSuspended();
     state.publishSourceIdentity();
     return true;
 }

@@ -105,6 +105,14 @@ private:
     [[nodiscard]] bool seekInFlightCoversLocked(double desired_absolute_seconds, double backward_slack,
                                                 double forward_slack) const;
     [[nodiscard]] bool displayFrameCoversDesiredLocked(double desired_absolute_seconds) const;
+    /// Whether the next refresh replaces the frame on display with the first pending one.
+    [[nodiscard]] bool nextFrameIsDueLocked(double desired_absolute_seconds) const;
+    /// Whether the frame on display is the one for the clock and none that follows it has fallen
+    /// due, whether that one is here already or still to be decoded. A seek lands on the frame
+    /// that ends at the clock when the clock stands on a frame's first moment.
+    [[nodiscard]] bool displayFrameIsLastDueLocked(double desired_absolute_seconds) const;
+    /// Whether no further frame will come: the source stopped or failed.
+    [[nodiscard]] bool endedLocked() const;
     bool promoteNextFrameLocked();
     bool seekBackendToAbsolute(double absolute_seconds, std::string* error);
     DecodeOutcome decodeNextFrame(double minimum_absolute_seconds, DecodedFrameSlot* out, std::string* error);

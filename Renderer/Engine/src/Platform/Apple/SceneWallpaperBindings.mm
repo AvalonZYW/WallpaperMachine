@@ -496,6 +496,7 @@ PropertyKind property_kind(std::string_view name)
         { PROPERTY_PROJECT_PROPERTY_OVERRIDE_JSON, PropertyKind::String },
         { PROPERTY_PROJECT_PROPERTY_RESET, PropertyKind::Bool },
         { PROPERTY_PROJECT_PROPERTY_PREVIEW_JSON, PropertyKind::String },
+        { PROPERTY_KEEP_LOADED_WHILE_PAUSED, PropertyKind::Bool },
         { PROPERTY_FORCE_SHADER_REFRESH, PropertyKind::Bool },
         { PROPERTY_FIRST_FRAME_CALLBACK, PropertyKind::Object },
         { PROPERTY_POINTER_INPUT_CALLBACK, PropertyKind::Object },

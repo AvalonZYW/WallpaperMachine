@@ -96,6 +96,15 @@ std::shared_ptr<looper::Message> CreateMsgWithCmd(const std::shared_ptr<looper::
     return msg;
 }
 
+/// Takes the host callback a property message carries. True when there is one to call now.
+template<typename Callback>
+bool TakeCallback(looper::Message& msg, Callback& into) {
+    std::shared_ptr<Callback> callback;
+    if (! msg.findObject("value", &callback) || callback == nullptr) return false;
+    into = *callback;
+    return static_cast<bool>(into);
+}
+
 /// What a caller blocked on a render-thread surface command waits for. Completed by the handler
 /// that ran the command, or with `false` by whoever drops the command unprocessed.
 struct SurfaceTicket {
@@ -1261,13 +1270,16 @@ private:
         return renderInited();
     }
 
+    /// Whether the scene's picture stays on the layer without what the scene is drawn with.
+    bool layerShowsScene() const {
+        if (m_scene == nullptr || m_rg == nullptr) return false;
+        return ! m_render_blocked && m_scene->first_frame_ok && m_layer_has_picture;
+    }
+
     void handleTrimSuspended(const std::shared_ptr<looper::Message>& msg) {
         int32_t gen = 0;
         if (! msg->findInt32("gen", &gen) || ! canTrimSuspended(gen)) return;
-        // Only a scene whose picture stays on the layer without it can go.
-        const bool shown = m_scene != nullptr && m_rg != nullptr && ! m_render_blocked &&
-                           m_scene->first_frame_ok && m_layer_has_picture;
-        if (shown && ! m_keeps_graph_while_paused.load(std::memory_order_relaxed)) {
+        if (layerShowsScene() && ! m_keeps_graph_while_paused.load(std::memory_order_relaxed)) {
             releaseSuspendedGraph();
         } else {
             m_render->TrimForSuspension();
@@ -1283,6 +1295,10 @@ private:
             scheduleSuspendTrim();
             return;
         }
+        noteGraphReleased();
+    }
+
+    void noteGraphReleased() {
         m_rg.reset();
         m_graph_released = true;
 #ifdef __APPLE__
@@ -1299,6 +1315,29 @@ private:
         counters.Add(OWE_RC_RENDER_FAILURES);
         main_handler.sendRenderFailure();
         return false;
+    }
+
+    /// Serves a poster of a scene whose graph was let go of: it is drawn once where it stands,
+    /// for the poster alone, and let go of again. The layer keeps its picture, and the scene
+    /// resumes as if nobody had asked.
+    void servePosterWhileReleased() {
+        if (! renderInited() || ! m_render->BeginPosterWhileReleased()) return;
+        const bool built = restoreSuspendedGraph();
+        if (built && m_render->DrawPosterWhileReleased(*m_scene)) {
+            servePoster();
+        } else {
+            LOG_ERROR("desktop poster export failed: %s", m_render->lastError().c_str());
+        }
+        m_render->EndPosterWhileReleased(*m_scene);
+        if (built) noteGraphReleased();
+    }
+
+    /// Serves a poster from the last frame drawn.
+    void servePoster() {
+        if (m_render->ServicePosterRequest(*m_scene) != metal::PosterServiceResult::Failed) return;
+        // The scene still draws, only this export failed, and the mailbox's
+        // own backoff decides when to try again.
+        LOG_ERROR("desktop poster export failed: %s", m_render->lastError().c_str());
     }
 
     void handleStopPauseState(bool paused) {
@@ -1647,22 +1686,9 @@ private:
         // the user merely paused is not blocked and is still sampled.
         if (! m_render->hasBackend() || m_scene == nullptr || m_render_blocked) return;
         if (m_graph_released) {
-            // Nothing is left to read back: the scene is drawn once where it stands, which
-            // serves the request, and is let go of again if it stays paused.
-            if (renderInited() && restoreSuspendedGraph()) drawScene(*m_scene, std::nullopt);
-            return;
-        }
-        switch (m_render->ServicePosterRequest(*m_scene)) {
-        case metal::PosterServiceResult::Failed:
-            // The scene still draws, only this export failed, and the mailbox's
-            // own backoff decides when to try again.
-            LOG_ERROR("desktop poster export failed: %s", m_render->lastError().c_str());
-            break;
-        case metal::PosterServiceResult::NoFrameYet:
-        case metal::PosterServiceResult::NotRequested:
-        case metal::PosterServiceResult::Submitted:
-        case metal::PosterServiceResult::Busy:
-            break;
+            servePosterWhileReleased();
+        } else {
+            servePoster();
         }
     }
     MHANDLER_CMD(CAPTURE_LAYER_STATE) {
@@ -1899,8 +1925,8 @@ private:
     std::shared_ptr<void>                m_layer_state_observer;
     std::unique_ptr<rg::RenderGraph>      m_rg { nullptr };
     /// The scene has no graph because it stayed paused, not because it cannot be drawn
-    /// (`releaseSuspendedGraph`).
-    bool                                m_graph_released { false };
+    /// (`releaseSuspendedGraph`). Written by the render thread, and read there but for tests.
+    std::atomic<bool>                   m_graph_released { false };
     /// The host wants a paused scene kept ready to draw (`PROPERTY_KEEP_LOADED_WHILE_PAUSED`).
     /// Written by the control thread.
     std::atomic<bool>                   m_keeps_graph_while_paused { false };
@@ -2091,6 +2117,10 @@ void SceneWallpaperInputTestAccess::SetSuspendDelay(SceneWallpaper& wallpaper,
                                                     std::chrono::milliseconds delay) {
     wallpaper.m_main_handler->renderHandler()->m_suspend_trim_delay_ns.store(
         std::chrono::nanoseconds(delay).count(), std::memory_order_relaxed);
+}
+
+bool SceneWallpaperInputTestAccess::GraphReleased(SceneWallpaper& wallpaper) {
+    return wallpaper.m_main_handler->renderHandler()->m_graph_released.load();
 }
 
 bool SceneWallpaperInputTestAccess::SurfaceHandedOver(SceneWallpaper& wallpaper) {
@@ -2444,27 +2474,17 @@ MHANDLER_CMD_IMPL(MainHandler, SET_PROPERTY) {
         if (! msg->findString("value", &text)) return;
         previewProjectProperties(text);
     } else if (name == PROPERTY_FIRST_FRAME_CALLBACK) {
-        std::shared_ptr<FirstFrameCallback> callback;
-        if (! msg->findObject("value", &callback) || callback == nullptr) return;
-        m_first_frame_callback = *callback;
+        (void)TakeCallback(*msg, m_first_frame_callback);
     } else if (name == PROPERTY_POINTER_INPUT_CALLBACK) {
-        std::shared_ptr<PointerInputCallback> callback;
-        if (! msg->findObject("value", &callback) || callback == nullptr) return;
-        m_pointer_input_callback = *callback;
-        if (m_pointer_input_callback) m_pointer_input_callback(m_accepts_pointer_input);
+        if (TakeCallback(*msg, m_pointer_input_callback))
+            m_pointer_input_callback(m_accepts_pointer_input);
     } else if (name == PROPERTY_USER_SHORTCUT_CALLBACK) {
-        std::shared_ptr<UserShortcutCallback> callback;
-        if (! msg->findObject("value", &callback) || callback == nullptr) return;
-        m_user_shortcut_callback = *callback;
+        (void)TakeCallback(*msg, m_user_shortcut_callback);
     } else if (name == PROPERTY_AUDIO_REQUIREMENT_CALLBACK) {
-        std::shared_ptr<AudioRequirementCallback> callback;
-        if (! msg->findObject("value", &callback) || callback == nullptr) return;
-        m_audio_requirement_callback = *callback;
-        if (m_audio_requirement_callback) m_audio_requirement_callback(m_requires_audio);
+        if (TakeCallback(*msg, m_audio_requirement_callback))
+            m_audio_requirement_callback(m_requires_audio);
     } else if (name == PROPERTY_RENDER_FAILURE_CALLBACK) {
-        std::shared_ptr<RenderFailureCallback> callback;
-        if (! msg->findObject("value", &callback) || callback == nullptr) return;
-        m_render_failure_callback = *callback;
+        (void)TakeCallback(*msg, m_render_failure_callback);
     }
     // Any other name is accepted and ignored.
 }

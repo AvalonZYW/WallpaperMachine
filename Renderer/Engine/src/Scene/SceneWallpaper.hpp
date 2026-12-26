@@ -297,6 +297,8 @@ struct SceneWallpaperInputTestAccess {
     static bool SurfaceHandedOver(SceneWallpaper&);
     /// How long the pauses that begin from now on last before the scene gives its memory back.
     static void SetSuspendDelay(SceneWallpaper&, std::chrono::milliseconds);
+    /// Whether a scene that stayed paused has let go of what it is drawn with.
+    static bool GraphReleased(SceneWallpaper&);
 };
 #endif
 } // namespace wallpaper

@@ -984,7 +984,11 @@ TEST_F(UnchangedPresent, ThePauseThatIsOverDoesNotLetGoOfAPlayingScene)
     ASSERT_TRUE(running.WaitForFirstFrame());
     running.wallpaper().pause();
     std::this_thread::sleep_for(30ms);
+    const auto paused = running.Read();
     running.wallpaper().play();
+    ASSERT_TRUE(running.WaitFor([&](const Counters& c) {
+        return c[OWE_RC_SIMULATION_TICKS] > paused[OWE_RC_SIMULATION_TICKS];
+    }));
     const auto deadline = std::chrono::steady_clock::now() + 300ms;
     while (std::chrono::steady_clock::now() < deadline) {
         ASSERT_GT(running.Read()[OWE_RC_RENDER_TARGET_BYTES], 0u);
@@ -993,7 +997,8 @@ TEST_F(UnchangedPresent, ThePauseThatIsOverDoesNotLetGoOfAPlayingScene)
 }
 
 // The host may want a picture of a scene that holds nothing to draw it with. It gets the one
-// that is on the layer, the scene stays paused where it stands, and the memory goes again.
+// that is on the layer, which is given nothing new and asked for no drawable, the scene stays
+// paused where it stands, and the memory goes again.
 TEST_F(UnchangedPresent, APosterOfAPausedSceneThatLetGoIsThePictureOnTheLayer)
 {
     RunningWallpaper running(WriteFullCanvasScene(root_ / "scene"), root_ / "run");
@@ -1005,13 +1010,21 @@ TEST_F(UnchangedPresent, APosterOfAPausedSceneThatLetGoIsThePictureOnTheLayer)
 
     running.wallpaper().pause();
     ASSERT_TRUE(running.WaitUntilLetGo());
-    const auto ticks = running.Read()[OWE_RC_SIMULATION_TICKS];
+    const auto paused = running.Read();
     for (int request = 0; request < 2; ++request) {
         EXPECT_EQ(running.TakePoster(), shown);
-        EXPECT_EQ(running.Read()[OWE_RC_SIMULATION_TICKS], ticks);
-        EXPECT_EQ(running.Read()[OWE_RC_PAUSE_REASONS], OWE_RC_PAUSE_CLOCK_STOPPED);
         EXPECT_TRUE(running.WaitUntilLetGo()) << "the memory a poster needed was kept";
+        const auto after = running.Read();
+        EXPECT_EQ(after[OWE_RC_SIMULATION_TICKS], paused[OWE_RC_SIMULATION_TICKS]);
+        EXPECT_EQ(after[OWE_RC_PRESENT_REQUESTS], paused[OWE_RC_PRESENT_REQUESTS])
+            << "the layer was drawn to";
+        EXPECT_EQ(after[OWE_RC_PAUSE_REASONS], OWE_RC_PAUSE_CLOCK_STOPPED);
     }
+    running.wallpaper().play();
+    EXPECT_TRUE(running.WaitFor([&](const Counters& c) {
+        return c[OWE_RC_SIMULATION_TICKS] > paused[OWE_RC_SIMULATION_TICKS];
+    })) << "the scene did not play on";
+    EXPECT_EQ(running.wallpaper().surfaceHealth().failed_frames, 0u);
 }
 
 TEST_F(UnchangedPresent, AHostThatWantsPausedScenesKeptLoadedHasThemKept)

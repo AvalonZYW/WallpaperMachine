@@ -156,7 +156,6 @@ bool ClockedVideoSource::refreshFrame(std::string* error)
 
     const auto   started  = std::chrono::steady_clock::now();
     const double desired  = currentDesiredAbsoluteLocked();
-    const double slack    = presentationSlackSeconds();
     const double backward = backwardSlackSecondsLocked();
     const double forward  = forwardSlackSecondsLocked();
 
@@ -173,10 +172,7 @@ bool ClockedVideoSource::refreshFrame(std::string* error)
 
     // Every frame that has fallen due is passed over except the last, which is shown.
     bool promoted = false;
-    while (!m_pending_frames.empty() &&
-           (!m_display_frame_ready || m_pending_frames.front().absolute_seconds <= desired + slack)) {
-        promoted = promoteNextFrameLocked() || promoted;
-    }
+    while (nextFrameIsDueLocked(desired)) promoted = promoteNextFrameLocked() || promoted;
     if (promoted || m_seek.unclaimed || !m_display_frame_ready) m_condition.notify_all();
     if (m_display_frame_ready) return true;
 
@@ -199,17 +195,35 @@ bool ClockedVideoSource::waitForClock(std::chrono::milliseconds limit)
     while (refreshFrame(nullptr)) {
         std::unique_lock lock(m_mutex);
         const double desired = currentDesiredAbsoluteLocked();
-        if (displayFrameCoversDesiredLocked(desired)) return true;
+        const auto   arrived = [&] { return displayFrameIsLastDueLocked(desired); };
+        if (arrived()) return true;
         if (std::chrono::steady_clock::now() >= deadline) return false;
-        const bool woken = m_condition.wait_until(lock, deadline, [this, desired] {
-            return displayFrameCoversDesiredLocked(desired) || !m_last_error.empty() || m_stop_requested ||
-                   (!m_pending_frames.empty() &&
-                    m_pending_frames.front().absolute_seconds <= desired + presentationSlackSeconds());
+        const bool woken = m_condition.wait_until(lock, deadline, [&] {
+            return endedLocked() || nextFrameIsDueLocked(desired) || arrived();
         });
-        if (!woken || !m_last_error.empty() || m_stop_requested) return false;
+        if (!woken || endedLocked()) return false;
     }
     return false;
 }
+
+bool ClockedVideoSource::nextFrameIsDueLocked(double desired_absolute_seconds) const
+{
+    if (m_pending_frames.empty()) return false;
+    const double latest = desired_absolute_seconds + presentationSlackSeconds();
+    return !m_display_frame_ready || m_pending_frames.front().absolute_seconds <= latest;
+}
+
+bool ClockedVideoSource::displayFrameIsLastDueLocked(double desired_absolute_seconds) const
+{
+    const double latest = desired_absolute_seconds + presentationSlackSeconds();
+    if (!m_display_frame_ready || m_display_frame.absolute_seconds > latest) return false;
+    const double next   = m_pending_frames.empty()
+                              ? m_display_frame.absolute_seconds + m_frame_duration_seconds
+                              : m_pending_frames.front().absolute_seconds;
+    return latest < next;
+}
+
+bool ClockedVideoSource::endedLocked() const { return m_stop_requested || !m_last_error.empty(); }
 
 VideoTextureFrame ClockedVideoSource::currentFrame() const
 {

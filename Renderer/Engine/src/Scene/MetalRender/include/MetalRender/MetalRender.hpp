@@ -190,6 +190,17 @@ public:
     /// The caller sees to it that the layer has a picture. Changes nothing and returns false
     /// without a compiled graph, or while a poster is being read back.
     bool ReleaseForSuspension(Scene& scene);
+    /// A poster of a scene `ReleaseForSuspension` let go of, which nothing is left to read back
+    /// for: begin, compile the graph, draw it with `DrawPosterWhileReleased`, serve the request
+    /// with `ServicePosterRequest`, and end, whatever failed in between. The frame drawn for it
+    /// takes no drawable and works on copies (none is drawn when the picture itself was kept,
+    /// because the scene never clears it), and the end lets go of the graph again, so that the
+    /// picture on the layer and the frame the scene resumes with are those of a scene no poster
+    /// was asked of. False from the first when there is no released scene or no memory for the
+    /// copies; nothing has changed then. The end waits until the poster has reached the host.
+    bool BeginPosterWhileReleased();
+    bool DrawPosterWhileReleased(Scene& scene);
+    void EndPosterWhileReleased(Scene& scene);
     /// Marks transient GPU targets and shared textures purgeable when presentation is suspended.
     void TrimForSuspension();
     /// Restores purgeable GPU memory before resuming presentation; re-uploads any purged textures.

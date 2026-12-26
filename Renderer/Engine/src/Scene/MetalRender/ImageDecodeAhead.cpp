@@ -52,15 +52,17 @@ void ImageDecodeAhead::work()
 
 std::shared_ptr<Image> ImageDecodeAhead::take(const std::string& name)
 {
+    // The map itself does not change once it is made, only its entries do.
+    const auto found = m_entries.find(name);
+    if (found == m_entries.end()) return m_parser.Parse(name);
+    Entry&           entry = found->second;
     std::unique_lock lock(m_mutex);
-    const auto       found = m_entries.find(name);
-    if (found == m_entries.end() || found->second.stage == Stage::Waiting ||
-        found->second.stage == Stage::Taken) {
-        if (found != m_entries.end()) found->second.stage = Stage::Taken;
+    const bool       begun = entry.stage == Stage::Decoding || entry.stage == Stage::Ready;
+    if (! begun) {
+        entry.stage = Stage::Taken;
         lock.unlock();
         return m_parser.Parse(name);
     }
-    Entry& entry = found->second;
     m_changed.wait(lock, [&entry] { return entry.stage == Stage::Ready; });
     entry.stage = Stage::Taken;
     --m_ahead;

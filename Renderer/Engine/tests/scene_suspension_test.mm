@@ -1,7 +1,8 @@
 // A scene that stays paused lets go of everything it is drawn with, and playing it again builds
 // that back. What is held to here is that nothing of it is left meanwhile, and that the picture
 // goes on as if the scene had never been paused: byte for byte against a run that was not,
-// including scenes whose every frame starts from the one before.
+// including scenes whose every frame starts from the one before and layers that play a sheet of
+// pictures.
 
 #include <gtest/gtest.h>
 
@@ -78,13 +79,48 @@ void MakeEchoScene(ScenePackage& package)
     package.SetScene(SceneJson(SceneGeneral {}, { ImageLayerJson(MovingCard(package)), ImageLayerJson(echo) }));
 }
 
-/// The moving card over a canvas that is never cleared, so that it leaves a trail.
+/// The moving card, half seen through, over a canvas that is never cleared: it leaves a trail, and
+/// drawing it again where it stands changes the picture.
 void MakeTrailScene(ScenePackage& package)
 {
     SceneGeneral general;
-    general.extra = { { "clearenabled", false } };
+    general.extra   = { { "clearenabled", false } };
+    ImageLayer card = MovingCard(package);
+    card.alpha      = 0.5;
     package.SetProject();
-    package.SetScene(SceneJson(general, { ImageLayerJson(MovingCard(package)) }));
+    package.SetScene(SceneJson(general, { ImageLayerJson(card) }));
+}
+
+/// Two layers that play one sheet of pictures, the second from the fifth frame on: each stands at
+/// a frame of its own.
+void MakeSheetScene(ScenePackage& package)
+{
+    package.AddShader("sheet", StandardVertexShader(),
+                      "varying vec2 v_TexCoord;\n"
+                      "uniform sampler2D g_Texture0;\n"
+                      "uniform vec4 g_Texture0Rotation;\n"
+                      "uniform vec2 g_Texture0Translation;\n"
+                      "void main() {\n"
+                      "vec2 at = v_TexCoord.x * g_Texture0Rotation.xy + v_TexCoord.y * g_Texture0Rotation.zw;\n"
+                      "gl_FragColor = texSample2D(g_Texture0, g_Texture0Translation + at);\n"
+                      "}\n");
+    package.Put("materials/sheet.tex", MakeSpriteSheetTex(Gradient(256, 32), 8, 1, 0.03f));
+    ModelOptions options;
+    options.shader = "sheet";
+    ImageLayer first;
+    first.id     = 1;
+    first.name   = "first";
+    first.model  = package.AddImageModel("sheet", "sheet", options);
+    first.size   = { 96.0f, 96.0f };
+    first.origin = { 64.0f, 72.0f, 0.0f };
+    ImageLayer late = first;
+    late.id         = 2;
+    late.name       = "late";
+    late.origin     = { 192.0f, 72.0f, 0.0f };
+    const char* appears = "let ticks = 0; export function update(v) { return ++ticks > 4; }";
+    late.extra          = { { "visible", ScriptedValue(appears, false) } };
+    package.SetProject();
+    package.SetScene(SceneJson(SceneGeneral {}, { ImageLayerJson(first), ImageLayerJson(late) }));
 }
 
 /// The last frame before `interrupt` and the ones after it.
@@ -106,6 +142,42 @@ struct HistoryCase {
     void (*make)(ScenePackage&);
     int msaa;
 };
+
+struct Interruption {
+    const char* what;
+    bool (*run)(GpuScene&);
+};
+
+bool SuspendAndResume(GpuScene& scene) { return scene.Suspend() && scene.Resume(); }
+
+constexpr Interruption kInterruptions[] = {
+    { "suspended", &SuspendAndResume },
+    { "suspended twice",
+      [](GpuScene& scene) { return SuspendAndResume(scene) && SuspendAndResume(scene); } },
+    // A script that changes the layers on its first tick back asks for a new graph before
+    // anything was drawn with the one that brought the scene back.
+    { "rebuilt before its first frame back",
+      [](GpuScene& scene) { return SuspendAndResume(scene) && scene.Rebuild(); } },
+    { "suspended right after a rebuild",
+      [](GpuScene& scene) { return scene.Rebuild() && SuspendAndResume(scene); } },
+    // The host may ask for pictures of a scene that stays paused, which draws it.
+    { "asked for pictures while suspended",
+      [](GpuScene& scene) {
+          if (! scene.Suspend()) return false;
+          const auto first  = scene.PictureWhileSuspended().rgba;
+          const auto second = scene.PictureWhileSuspended().rgba;
+          EXPECT_EQ(first, second) << "a picture nobody saw moved the scene on";
+          return ! first.empty() && scene.Resume();
+      } },
+};
+
+void ExpectSameFrames(const std::vector<Image>& frames, const std::vector<Image>& plain)
+{
+    ASSERT_EQ(frames.size(), plain.size());
+    for (std::size_t i = 0; i < plain.size(); ++i) {
+        EXPECT_EQ(frames[i].rgba, plain[i].rgba) << "frame " << i << " after the pause";
+    }
+}
 
 class SceneSuspensionHistory : public ::testing::TestWithParam<HistoryCase> {};
 
@@ -164,34 +236,33 @@ TEST_P(SceneSuspensionHistory, FramesThatStartFromTheOneBeforeGoOnAsIfThereHadBe
     ASSERT_EQ(plain.size(), 4u);
     ASSERT_NE(plain[0].rgba, plain[1].rgba) << "nothing moves, so nothing is shown here";
 
-    const std::vector<std::pair<const char*, std::function<bool(GpuScene&)>>> interruptions {
-        { "suspended", [](GpuScene& scene) { return scene.Suspend() && scene.Resume(); } },
-        { "suspended twice", [](GpuScene& scene) {
-             return scene.Suspend() && scene.Resume() && scene.Suspend() && scene.Resume();
-         } },
-        // A script that changes the layers on its first tick back asks for a new graph
-        // before anything was drawn with the one that brought the scene back.
-        { "rebuilt before its first frame back", [](GpuScene& scene) {
-             return scene.Suspend() && scene.Resume() && scene.Rebuild();
-         } },
-        { "suspended right after a rebuild", [](GpuScene& scene) {
-             return scene.Rebuild() && scene.Suspend() && scene.Resume();
-         } },
-    };
-    for (const auto& [what, interrupt] : interruptions) {
-        SCOPED_TRACE(what);
-        const auto frames = Play(package, options, interrupt);
-        ASSERT_EQ(frames.size(), plain.size());
-        for (std::size_t i = 0; i < plain.size(); ++i) {
-            EXPECT_EQ(frames[i].rgba, plain[i].rgba) << "frame " << i << " after the pause";
-        }
+    for (const auto& interruption : kInterruptions) {
+        SCOPED_TRACE(interruption.what);
+        ExpectSameFrames(Play(package, options, interruption.run), plain);
+    }
+}
+
+TEST(SceneSuspension, APictureOfASuspendedSceneIsTheOneItStoppedOn)
+{
+    WE_SKIP_WITHOUT_METAL();
+    for (const auto make : { &MakeTrailScene, &MakeSheetScene }) {
+        ScenePackage package;
+        make(package);
+        GpuScene scene(package);
+        ASSERT_TRUE(scene.ok()) << scene.error();
+        ASSERT_TRUE(scene.Step(8)) << scene.error();
+        const auto stopped = scene.Picture().rgba;
+        ASSERT_FALSE(stopped.empty());
+        ASSERT_TRUE(scene.Suspend()) << scene.error();
+        EXPECT_EQ(scene.PictureWhileSuspended().rgba, stopped) << scene.error();
     }
 }
 
 INSTANTIATE_TEST_SUITE_P(Scenes, SceneSuspensionHistory,
                          ::testing::Values(HistoryCase { "Echo", &MakeEchoScene, 0 },
                                            HistoryCase { "Trail", &MakeTrailScene, 0 },
-                                           HistoryCase { "TrailMultisampled", &MakeTrailScene, 4 }),
+                                           HistoryCase { "TrailMultisampled", &MakeTrailScene, 4 },
+                                           HistoryCase { "Sheets", &MakeSheetScene, 0 }),
                          [](const auto& info) { return std::string(info.param.name); });
 
 // ---- decoding ahead -----------------------------------------------------------------------

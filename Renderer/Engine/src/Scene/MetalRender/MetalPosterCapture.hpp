@@ -46,6 +46,9 @@ public:
                               MTLPixelFormat format, const EncodeComposition& encode);
     /// Whether a capture has been encoded and has not reached the host yet.
     [[nodiscard]] bool inFlight() const;
+    /// Blocks until a capture that was encoded, and whose command buffer was committed, has
+    /// reached the host or failed.
+    void waitUntilDelivered() const;
     [[nodiscard]] const std::string& lastError() const;
 
 private:

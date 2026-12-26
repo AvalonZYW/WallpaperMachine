@@ -2955,9 +2955,14 @@ struct MetalRender::Impl
     bool planStaticSkips(Scene& scene, const uint8_t* uniform_base);
     bool clearTargetsOnce(const Scene& scene);
     void holdTargetsForRebuild();
+    void holdSheetsForRebuild();
+    /// Puts the sheets of a graph just prepared where `holdSheetsForRebuild` found them.
+    void restoreHeldSheets();
     /// Whether the picture `key` holds after a frame is one the next frame starts from, so
     /// that a graph built again for the same scene has to take it back.
     bool carriesPictureAcrossFrames(const Scene& scene, const std::string& key) const;
+    /// Whether there is a graph to let go of, and nothing that is still taking a picture of it.
+    bool canReleaseForSuspension() const;
     bool releaseForSuspension(const Scene& scene);
     void releaseSpareDrawables();
     /// The files `releaseForSuspension` dropped the pictures of, for the compile that brings
@@ -2969,6 +2974,34 @@ struct MetalRender::Impl
     /// Targets held across a graph rebuild of the same scene, keyed by target name.
     std::unordered_map<std::string, id<MTLTexture>> held_targets;
     std::unordered_map<std::string, id<MTLTexture>> held_ms_targets;
+    /// Which sheet of which pass a position belongs to: two layers that share a sheet each play it
+    /// on a clock of their own.
+    using SheetId = std::tuple<const SceneNode*, uint32_t, std::size_t, std::string>;
+    /// The positions one id had in the graph that is going, in the order of its passes: the
+    /// passes that draw a layer again (its reflection) have clocks of their own too.
+    using HeldSheets = std::map<SheetId, std::deque<SpriteAnimation::Position>>;
+    /// Where the sheets stood, held across a rebuild like the targets above.
+    HeldSheets held_sheets;
+    SheetId    sheetId(std::size_t pass, std::size_t slot) const;
+    /// What the next graph of the same scene goes on from.
+    struct Continuation
+    {
+        std::unordered_map<std::string, id<MTLTexture>> targets;
+        std::unordered_map<std::string, id<MTLTexture>> ms_targets;
+        HeldSheets                                      sheets;
+    };
+    /// Set while a scene that was let go of is drawn for a poster: what it resumes from, which
+    /// that drawing must not change.
+    std::optional<Continuation> set_aside;
+    bool                        setContinuationAside();
+    void                        putContinuationBack(const Scene& scene);
+    /// `textures` replaced by copies of them, made on the GPU ahead of the next frame.
+    bool copyHeldPictures(std::unordered_map<std::string, id<MTLTexture>>& textures,
+                          id<MTLCommandBuffer>                             command);
+    void dropHeldForRebuild();
+    /// The image the frame is presented in; nil when the layer has none to give, and for a frame
+    /// that is not for the layer.
+    id<CAMetalDrawable> nextDrawable() const;
     /// Textures reused from `held_targets` that already hold the previous frame's pixels.
     std::unordered_set<const void*> preserved_targets;
     id<MTLHeap>                     transient_target_heap { nil };
@@ -4422,6 +4455,43 @@ void MetalRender::Impl::holdTargetsForRebuild()
     }
 }
 
+MetalRender::Impl::SheetId MetalRender::Impl::sheetId(std::size_t pass, std::size_t slot) const
+{
+    const auto& desc = descriptions[pass];
+    return { desc.node, desc.material_slot, slot, desc.texture_keys[slot] };
+}
+
+void MetalRender::Impl::holdSheetsForRebuild()
+{
+    held_sheets.clear();
+    for (std::size_t i = 0; i < prepared.size(); ++i) {
+        for (const auto& [slot, sheet] : prepared[i].sprites) {
+            held_sheets[sheetId(i, slot)].push_back(sheet.Place());
+        }
+    }
+}
+
+void MetalRender::Impl::restoreHeldSheets()
+{
+    for (std::size_t i = 0; i < prepared.size(); ++i) {
+        for (auto& [slot, sheet] : prepared[i].sprites) {
+            const auto held = held_sheets.find(sheetId(i, slot));
+            if (held == held_sheets.end()) continue;
+            auto& places = held->second;
+            sheet.GoOnFrom(places.front());
+            // The last one is left for a pass the graph before did not have.
+            if (places.size() > 1) places.pop_front();
+        }
+    }
+}
+
+void MetalRender::Impl::dropHeldForRebuild()
+{
+    held_targets.clear();
+    held_ms_targets.clear();
+    held_sheets.clear();
+}
+
 void MetalRender::Impl::selectSampleCounts(Scene& scene)
 {
     target_samples.clear();
@@ -5639,12 +5709,19 @@ bool MetalRender::Impl::carriesPictureAcrossFrames(const Scene& scene, const std
     return isReadLayerComposite(scene, key);
 }
 
+bool MetalRender::Impl::canReleaseForSuspension() const
+{
+    const bool has_graph = inited && graph_ready && layer != nil;
+    // Letting go of the graph drops a poster that is still being read back.
+    return has_graph && ! poster.inFlight();
+}
+
 bool MetalRender::Impl::releaseForSuspension(const Scene& scene)
 {
-    // Letting go of the graph drops a poster that is still being read back.
-    if (! inited || ! graph_ready || layer == nil || poster.inFlight()) return false;
+    if (! canReleaseForSuspension()) return false;
     drainQueue();
     holdTargetsForRebuild();
+    holdSheetsForRebuild();
     std::erase_if(held_targets, [&](const auto& held) {
         return ! carriesPictureAcrossFrames(scene, held.first);
     });
@@ -5662,6 +5739,64 @@ bool MetalRender::Impl::releaseForSuspension(const Scene& scene)
     refreshRenderTargetBytesGauge();
     releaseSpareDrawables();
     return true;
+}
+
+bool MetalRender::Impl::copyHeldPictures(std::unordered_map<std::string, id<MTLTexture>>& textures,
+                                         id<MTLCommandBuffer>                             command)
+{
+    for (auto& [name, texture] : textures) {
+        MTLTextureDescriptor* descriptor = [MTLTextureDescriptor new];
+        descriptor.textureType      = texture.textureType;
+        descriptor.pixelFormat      = texture.pixelFormat;
+        descriptor.width            = texture.width;
+        descriptor.height           = texture.height;
+        descriptor.mipmapLevelCount = texture.mipmapLevelCount;
+        descriptor.sampleCount      = texture.sampleCount;
+        descriptor.usage            = texture.usage;
+        descriptor.storageMode      = texture.storageMode;
+        id<MTLTexture> copy = [device newTextureWithDescriptor:descriptor];
+        if (copy == nil) return fail("a picture of the paused scene could not be copied");
+        copy.label = [NSString stringWithUTF8String:name.c_str()];
+        id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+        [blit copyFromTexture:texture toTexture:copy];
+        [blit endEncoding];
+        texture = copy;
+    }
+    return true;
+}
+
+bool MetalRender::Impl::setContinuationAside()
+{
+    if (! inited || graph_ready) return false;
+    id<MTLCommandBuffer> command = [queue commandBuffer];
+    if (command == nil) return fail("a Metal command buffer could not be created");
+    Continuation original { held_targets, held_ms_targets, held_sheets };
+    if (! copyHeldPictures(held_targets, command) || ! copyHeldPictures(held_ms_targets, command)) {
+        held_targets    = std::move(original.targets);
+        held_ms_targets = std::move(original.ms_targets);
+        return false;
+    }
+    [command commit];
+    set_aside = std::move(original);
+    return true;
+}
+
+void MetalRender::Impl::putContinuationBack(const Scene& scene)
+{
+    if (! set_aside) return;
+    poster.waitUntilDelivered();
+    // False only for a graph that did not compile, which has nothing to let go of.
+    (void)releaseForSuspension(scene);
+    held_targets    = std::move(set_aside->targets);
+    held_ms_targets = std::move(set_aside->ms_targets);
+    held_sheets     = std::move(set_aside->sheets);
+    set_aside.reset();
+    refreshRenderTargetBytesGauge();
+}
+
+id<CAMetalDrawable> MetalRender::Impl::nextDrawable() const
+{
+    return set_aside ? nil : [layer nextDrawable];
 }
 
 /// The surface stands still until the scene is back, so its pictures are decoded side by side. A
@@ -8897,8 +9032,7 @@ bool MetalRender::Impl::compile(Scene& scene, rg::RenderGraph& graph)
     // take back are the ones it no longer uses: closed with the compile, however it ends.
     AUTO_DELETER(held_videos, [this]() {
         video.closeHeld();
-        held_targets.clear();
-        held_ms_targets.clear();
+        dropHeldForRebuild();
     });
     // The image parser decides how many levels of a texture to keep from the size of the
     // surface it ends up on; a display-sized scene has no surface of its own, so no cap.
@@ -9023,6 +9157,7 @@ bool MetalRender::Impl::compile(Scene& scene, rg::RenderGraph& graph)
             uniform_cursor      += reserved;
         }
     }
+    restoreHeldSheets();
     // After the passes are prepared: which ones depth-test is decided there.
     refreshPassTargets(scene);
 
@@ -9661,8 +9796,7 @@ bool MetalRender::resetSurface(const MetalRenderInitInfo& info)
 bool MetalRender::clearLastRenderGraph()
 {
     @autoreleasepool {
-        pImpl->held_targets.clear();
-        pImpl->held_ms_targets.clear();
+        pImpl->dropHeldForRebuild();
         pImpl->suspended_images.clear();
         pImpl->releaseGraph();
         pImpl->video.closeHeld();
@@ -9675,6 +9809,7 @@ bool MetalRender::clearLastRenderGraphForRebuild()
     @autoreleasepool {
         pImpl->video.hold();
         pImpl->holdTargetsForRebuild();
+        pImpl->holdSheetsForRebuild();
         pImpl->releaseGraph();
         return true;
     }
@@ -9686,8 +9821,7 @@ bool MetalRender::compileRenderGraph(Scene& scene, rg::RenderGraph& graph)
         // The compile a rebuild set its videos aside for is not going to happen, and
         // nothing else would close them.
         pImpl->video.closeHeld();
-        pImpl->held_targets.clear();
-        pImpl->held_ms_targets.clear();
+        pImpl->dropHeldForRebuild();
         return pImpl->fail("the native renderer is not initialised");
     }
     @autoreleasepool {
@@ -10902,9 +11036,10 @@ bool MetalRender::drawFrame(Scene& scene, bool* presented)
             return true;
         }
 
-        id<CAMetalDrawable> drawable = [impl.layer nextDrawable];
+        id<CAMetalDrawable> drawable = impl.nextDrawable();
         if (drawable == nil) {
-            // The layer has no drawable to give right now. The passes already
+            // The layer has no drawable to give right now, or the frame is not
+            // for it. The passes already
             // encoded still run, so the targets and the reuse plan agree, but
             // nothing reaches the surface: `presented` stays false and the
             // next frame presents whatever it would have.
@@ -11070,6 +11205,41 @@ bool MetalRender::ReleaseForSuspension(Scene& scene)
     if (pImpl == nullptr) return false;
     @autoreleasepool {
         return pImpl->releaseForSuspension(scene);
+    }
+}
+
+bool MetalRender::BeginPosterWhileReleased()
+{
+    if (pImpl == nullptr) return false;
+    @autoreleasepool {
+        return pImpl->setContinuationAside();
+    }
+}
+
+bool MetalRender::DrawPosterWhileReleased(Scene& scene)
+{
+    // The output of a scene that does not clear it is among what was kept, and is the picture
+    // on the layer. Drawing would blend the scene over it once more.
+    if (pImpl->graph_ready && pImpl->preserved_targets.contains(
+                                  (__bridge const void*)pImpl->scene_output_target)) {
+        pImpl->frame_drawn = true;
+        return true;
+    }
+    // Nothing moves on for a frame that is not shown: the sheets show where they stand, and
+    // what a script asked for is still there for the frame that is.
+    const double frame_time    = std::exchange(scene.frameTime, 0.0);
+    auto         effect_clears = scene.pending_effect_clears;
+    const bool   drawn         = drawFrame(scene);
+    scene.frameTime             = frame_time;
+    scene.pending_effect_clears = std::move(effect_clears);
+    return drawn;
+}
+
+void MetalRender::EndPosterWhileReleased(Scene& scene)
+{
+    if (pImpl == nullptr) return;
+    @autoreleasepool {
+        pImpl->putContinuationBack(scene);
     }
 }
 

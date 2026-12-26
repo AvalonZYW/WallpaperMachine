@@ -1754,8 +1754,10 @@ Desktop posters work on both backends and need no setting: each re-draws its fin
 composition — fit, zoom, flip and position included — into an image of its own only
 when a poster is requested, including while the scene is idle or paused. The
 Compatibility drawable is therefore only ever rendered to, never read back. A scene that
-[let go of its memory](#what-a-paused-scene-keeps) is built again for the request, drawn once
-where it stands, and lets go again.
+[let go of its memory](#what-a-paused-scene-keeps) is built again for the request and drawn once
+where it stands, on copies of the pictures it goes on from and without a drawable, and lets go
+again when the poster has reached the host. The layer keeps its picture, and the scene resumes as
+if nobody had asked.
 
 Where the picture sits is one layout shared by both backends, the pointer mapping and
 the posters. The scaling mode and the scale factor decide how large the picture is;
@@ -2990,7 +2992,8 @@ nothing is drawn. A pause shorter than that costs nothing to end.
 What stays is what playback goes on from. The parsed scene keeps its scripts, particles,
 animations and clocks, a few megabytes. Of the render targets, only the ones a frame starts from
 are kept: a target that carries the previous frame, the composite of a layer that another layer
-samples, and the output of a scene that does not clear it.
+samples, and the output of a scene that does not clear it. Each layer that plays a sprite sheet
+keeps its place in it, across any rebuild of the graph.
 
 Resuming builds the graph again from the scene in memory, as a script that changes the layers
 does while it plays; the package is not parsed again and the shader programs are still cached.

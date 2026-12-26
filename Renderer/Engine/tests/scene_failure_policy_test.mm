@@ -234,6 +234,16 @@ public:
         std::unique_lock lock(m_mutex);
         return m_changed.wait_for(lock, 10s, [&] { return m_failure_reports >= count; });
     }
+    /// Waits until a scene that stays paused has let go of what it is drawn with.
+    bool WaitUntilLetGo()
+    {
+        const auto deadline = std::chrono::steady_clock::now() + 10s;
+        while (! SceneWallpaperInputTestAccess::GraphReleased(m_wallpaper)) {
+            if (std::chrono::steady_clock::now() > deadline) return false;
+            std::this_thread::sleep_for(2ms);
+        }
+        return true;
+    }
     int FirstFrames()
     {
         std::scoped_lock lock(m_mutex);
@@ -519,10 +529,10 @@ TEST_F(SceneFailurePolicy, AScenePausedForLongThatDoesNotComeBackHoldsItsFrameAn
     SceneWallpaperInputTestAccess::SetSuspendDelay(running.wallpaper(), 30ms);
     ASSERT_TRUE(running.WaitForFirstFrame());
     std::this_thread::sleep_for(200ms);
+    ASSERT_GT(running.Presented(), 0u);
     running.wallpaper().pause();
-    std::this_thread::sleep_for(300ms);
+    ASSERT_TRUE(running.WaitUntilLetGo());
     const auto shown = running.Presented();
-    ASSERT_GT(shown, 0u);
     EXPECT_EQ(running.FailureReports(), 0);
 
     SceneBackendFaults::Instance().Arm(SceneBackendFault::NativeCompile, "forced compile failure");

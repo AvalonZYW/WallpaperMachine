@@ -190,6 +190,15 @@ public:
         OWE_FORWARD(ReleaseForSuspension(scene));
         return false;
     }
+    bool BeginPosterWhileReleased() {
+        OWE_FORWARD(BeginPosterWhileReleased());
+        return false;
+    }
+    bool DrawPosterWhileReleased(Scene& scene) {
+        OWE_FORWARD(DrawPosterWhileReleased(scene));
+        return false;
+    }
+    void EndPosterWhileReleased(Scene& scene) { OWE_FORWARD_VOID(EndPosterWhileReleased(scene)); }
     void TrimForSuspension() { OWE_FORWARD_VOID(TrimForSuspension()); }
     bool RestoreFromSuspension(Scene& scene) {
         OWE_FORWARD(RestoreFromSuspension(scene));

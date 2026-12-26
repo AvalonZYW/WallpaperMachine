@@ -848,6 +848,14 @@ TEST_F(VideoSourceClock, AReopenedSourceCanBeWaitedForUntilItIsAtTheClock) {
     EXPECT_TRUE(source->waitForClock(std::chrono::seconds(5)));
     EXPECT_NEAR(source->currentFrame().pts_seconds, 6.5, 0.05);
     EXPECT_EQ(source->sourceStats().seek_requests, 1u) << "the wait sent the decoder back again";
+
+    // A clock on a frame's first moment asks for that frame. The one before it ends there, and
+    // is what a seek decodes first.
+    for (const double clock : { 2.0, 8.5, 1.0, 5.0, 3.5 }) {
+        ASSERT_TRUE(source->syncPlayback(VideoPlaybackState { true, 1.0f, clock }, &error)) << error;
+        EXPECT_TRUE(source->waitForClock(std::chrono::seconds(5))) << clock;
+        EXPECT_NEAR(source->currentFrame().pts_seconds, clock, 0.005);
+    }
 }
 
 // The picture of a jump of the clock has to arrive even when frames are asked for
