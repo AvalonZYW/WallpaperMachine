@@ -507,6 +507,11 @@ public:
 
     bool renderInited() const { return m_render->inited(); }
 
+    /// Whether a paused scene keeps what it is drawn with. Read when a pause has lasted.
+    void setKeepsGraphWhilePaused(bool keeps) {
+        m_keeps_graph_while_paused.store(keeps, std::memory_order_relaxed);
+    }
+
     /// Destroys the renderer, after the GPU work in flight has finished. For a handler whose
     /// thread has ended.
     void releaseRenderer() {
@@ -1026,6 +1031,7 @@ private:
             return false;
         }
         m_rg.reset();
+        m_graph_released = false;
         // Targets are allocated once, at the size they will keep.
         m_scene->render_scale = m_render_scale;
         m_scene->resolution   = CurrentSceneResolution();
@@ -1257,8 +1263,42 @@ private:
 
     void handleTrimSuspended(const std::shared_ptr<looper::Message>& msg) {
         int32_t gen = 0;
-        if (! msg->findInt32("gen", &gen)) return;
-        if (canTrimSuspended(gen)) m_render->TrimForSuspension();
+        if (! msg->findInt32("gen", &gen) || ! canTrimSuspended(gen)) return;
+        // Only a scene whose picture stays on the layer without it can go.
+        const bool shown = m_scene != nullptr && m_rg != nullptr && ! m_render_blocked &&
+                           m_scene->first_frame_ok && m_layer_has_picture;
+        if (shown && ! m_keeps_graph_while_paused.load(std::memory_order_relaxed)) {
+            releaseSuspendedGraph();
+        } else {
+            m_render->TrimForSuspension();
+        }
+    }
+
+    /// Lets go of what a scene that stays paused was drawn with. The layer shows the last frame
+    /// on its own, so nothing on screen changes. `m_scene` stays: its scripts, particles and
+    /// clocks are what playback goes on from, and they are small beside the graph.
+    void releaseSuspendedGraph() {
+        if (! m_render->ReleaseForSuspension(*m_scene)) {
+            // A poster is still being read back.
+            scheduleSuspendTrim();
+            return;
+        }
+        m_rg.reset();
+        m_graph_released = true;
+#ifdef __APPLE__
+        malloc_zone_pressure_relief(nullptr, 0);
+#endif
+    }
+
+    /// Builds again what `releaseSuspendedGraph` let go of. The layer keeps the old frame until
+    /// the next one is presented. A build that fails is reported like a failed draw, because the
+    /// scene had been drawing: the host rebuilds the surface instead of leaving it stopped.
+    bool restoreSuspendedGraph() {
+        if (! m_graph_released || ! renderInited()) return true;
+        if (rebuildRenderGraph()) return true;
+        counters.Add(OWE_RC_RENDER_FAILURES);
+        main_handler.sendRenderFailure();
+        return false;
     }
 
     void handleStopPauseState(bool paused) {
@@ -1267,6 +1307,7 @@ private:
         // e1 R-R5: a resume forgets which frame was last presented.
         if (! paused) {
             m_render->InvalidatePresentedFrame();
+            (void)restoreSuspendedGraph();
             if (m_scene != nullptr && renderInited()) m_render->RestoreFromSuspension(*m_scene);
         }
         syncFrameClock();
@@ -1324,7 +1365,8 @@ private:
         if (! mode) return;
         m_scaling_mode = *mode;
         const bool needs_raster_rebuild = m_render->SetWallpaperScalingMode(m_scaling_mode);
-        if (needs_raster_rebuild && renderInited()) (void)rebuildRenderGraph();
+        // A released graph is built in the new mode when the scene resumes.
+        if (needs_raster_rebuild && renderInited() && ! m_graph_released) (void)rebuildRenderGraph();
     }
     MHANDLER_CMD(SET_SCALINGFACTOR) {
         float value = 1.0f;
@@ -1424,6 +1466,7 @@ private:
             return false;
         }
         m_rg.reset();
+        m_graph_released = false;
 
         if (m_scene != nullptr && m_scene->runtime != nullptr) {
             m_scene->runtime->SetAudioRequirementListener({});
@@ -1603,6 +1646,12 @@ private:
         // it. `m_render_blocked` covers a surface mid-reconfigure; a wallpaper
         // the user merely paused is not blocked and is still sampled.
         if (! m_render->hasBackend() || m_scene == nullptr || m_render_blocked) return;
+        if (m_graph_released) {
+            // Nothing is left to read back: the scene is drawn once where it stands, which
+            // serves the request, and is let go of again if it stays paused.
+            if (renderInited() && restoreSuspendedGraph()) drawScene(*m_scene, std::nullopt);
+            return;
+        }
         switch (m_render->ServicePosterRequest(*m_scene)) {
         case metal::PosterServiceResult::Failed:
             // The scene still draws, only this export failed, and the mailbox's
@@ -1849,8 +1898,17 @@ private:
     std::shared_ptr<RenderInitInfo>      m_render_init_info;
     std::shared_ptr<void>                m_layer_state_observer;
     std::unique_ptr<rg::RenderGraph>      m_rg { nullptr };
+    /// The scene has no graph because it stayed paused, not because it cannot be drawn
+    /// (`releaseSuspendedGraph`).
+    bool                                m_graph_released { false };
+    /// The host wants a paused scene kept ready to draw (`PROPERTY_KEEP_LOADED_WHILE_PAUSED`).
+    /// Written by the control thread.
+    std::atomic<bool>                   m_keeps_graph_while_paused { false };
     bool                                m_render_blocked { false };
     int32_t                             m_suspend_trim_generation { 0 };
+    /// How long a pause has to last before the scene gives its memory back, so that a short one
+    /// costs nothing to end. Shortened by tests.
+    std::atomic<int64_t>                m_suspend_trim_delay_ns { 5LL * 1000 * 1000 * 1000 };
     struct SuspendTrimCtx {
         std::weak_ptr<looper::Handler> handler;
         int32_t                        gen { 0 };
@@ -1867,7 +1925,7 @@ private:
 #ifdef __APPLE__
         auto ctx = std::make_unique<SuspendTrimCtx>(
             SuspendTrimCtx { weak_from_this(), m_suspend_trim_generation });
-        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC),
+        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, m_suspend_trim_delay_ns.load(std::memory_order_relaxed)),
                          dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ctx.release(),
                          &postSuspendTrim);
 #endif
@@ -2027,6 +2085,12 @@ void SceneWallpaperInputTestAccess::UseNullSoundOutput(SceneWallpaper& wallpaper
 
 uint64_t SceneWallpaperInputTestAccess::SoundOutputStarts(SceneWallpaper& wallpaper) {
     return wallpaper.m_main_handler->m_sound_manager->OutputStarts();
+}
+
+void SceneWallpaperInputTestAccess::SetSuspendDelay(SceneWallpaper& wallpaper,
+                                                    std::chrono::milliseconds delay) {
+    wallpaper.m_main_handler->renderHandler()->m_suspend_trim_delay_ns.store(
+        std::chrono::nanoseconds(delay).count(), std::memory_order_relaxed);
 }
 
 bool SceneWallpaperInputTestAccess::SurfaceHandedOver(SceneWallpaper& wallpaper) {
@@ -2370,6 +2434,9 @@ MHANDLER_CMD_IMPL(MainHandler, SET_PROPERTY) {
     } else if (name == PROPERTY_PROJECT_PROPERTY_RESET) {
         if (! msg->findBool("value", &flag) || ! flag) return;
         if (resetProjectPropertyOverride()) loadScene();
+    } else if (name == PROPERTY_KEEP_LOADED_WHILE_PAUSED) {
+        if (! msg->findBool("value", &flag)) return;
+        m_render_handler->setKeepsGraphWhilePaused(flag);
     } else if (name == PROPERTY_FORCE_SHADER_REFRESH) {
         if (! msg->findBool("value", &flag)) return;
         m_force_refresh = flag;

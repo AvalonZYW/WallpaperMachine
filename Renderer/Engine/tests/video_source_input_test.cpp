@@ -830,6 +830,26 @@ TEST_F(VideoSourceClock, AReopenedSourceIsSoughtToTheClockOnceAndLeftToLand) {
     EXPECT_EQ(looping->sourceStats().seek_requests, 1u);
 }
 
+// A scene that comes back from a long pause is not shown before its videos are where they were,
+// so there the open is followed by a wait for the seek. It is bounded: a decoder that takes
+// longer leaves the head of the clip on offer, as every other open does.
+TEST_F(VideoSourceClock, AReopenedSourceCanBeWaitedForUntilItIsAtTheClock) {
+    auto source = Open("waited-for.mp4", 10);
+    ASSERT_NE(source, nullptr);
+    std::string error;
+    ASSERT_TRUE(source->prime(&error)) << error;
+    // Nothing to wait for at the head, where an opened source is.
+    ASSERT_TRUE(source->syncPlayback(VideoPlaybackState { true, 1.0f, 0.0 }, &error)) << error;
+    EXPECT_TRUE(source->waitForClock(std::chrono::milliseconds(0)));
+
+    ASSERT_TRUE(source->syncPlayback(VideoPlaybackState { true, 1.0f, 6.5 }, &error)) << error;
+    EXPECT_FALSE(source->waitForClock(std::chrono::milliseconds(0))) << "it did not say the time had run out";
+    EXPECT_NEAR(source->currentFrame().pts_seconds, 0.0, 0.1);
+    EXPECT_TRUE(source->waitForClock(std::chrono::seconds(5)));
+    EXPECT_NEAR(source->currentFrame().pts_seconds, 6.5, 0.05);
+    EXPECT_EQ(source->sourceStats().seek_requests, 1u) << "the wait sent the decoder back again";
+}
+
 // The picture of a jump of the clock has to arrive even when frames are asked for
 // faster than a seek takes. A seek asked for again on every call restarts the
 // decode from the keyframe each time, so the display never leaves the frame it had.

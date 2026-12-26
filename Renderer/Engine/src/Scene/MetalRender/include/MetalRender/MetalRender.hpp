@@ -183,6 +183,13 @@ public:
     /// whatever it would have presented anyway.
     void InvalidatePresentedFrame();
 
+    /// Lets go of the compiled graph of a scene whose presentation stays paused, with all that
+    /// only it uses: render targets, uploaded pictures, buffers, open videos and the layer's
+    /// spare drawables. The layer keeps showing the last frame. Kept are the pictures the next
+    /// frame starts from, for the `compileRenderGraph` that brings the same scene back.
+    /// The caller sees to it that the layer has a picture. Changes nothing and returns false
+    /// without a compiled graph, or while a poster is being read back.
+    bool ReleaseForSuspension(Scene& scene);
     /// Marks transient GPU targets and shared textures purgeable when presentation is suspended.
     void TrimForSuspension();
     /// Restores purgeable GPU memory before resuming presentation; re-uploads any purged textures.

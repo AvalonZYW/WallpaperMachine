@@ -23,7 +23,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <map>
+#include <set>
 #include <utility>
 
 namespace wallpaper::metal
@@ -40,6 +42,11 @@ constexpr MTLPixelFormat kVideoDestinationPixelFormat = MTLPixelFormatBGRA8Unorm
 /// the one this frame writes. A destination a command buffer may still be
 /// reading is therefore never the one chosen next.
 constexpr std::size_t kDestinationSlots = 3;
+
+/// How long a scene coming back from a suspension waits for its videos to reach the pictures they
+/// stopped on. The surface shows those meanwhile, so waiting looks like the pause going on; a seek
+/// that takes longer than this shows the head of the clip until it lands.
+constexpr std::chrono::milliseconds kSuspendedSeekLimit { 1500 };
 
 bool SetError(std::string* error, std::string message)
 {
@@ -251,6 +258,8 @@ struct MetalVideoTextures::State {
     /// What a graph being rebuilt set aside (`hold`) for the compile that follows
     /// to take back: each one's decoder, with what is reported of its work so far.
     std::map<std::string, VideoSourceEntry> held;
+    /// The videos `suspend` closed, for the compile that brings the scene back.
+    std::set<std::string>                   suspended;
     std::map<std::string, VideoConsumerDemand> demand;
     RendererCounters*                       counters { nullptr };
     bool                                    paused { false };
@@ -555,6 +564,18 @@ bool MetalVideoTextures::prepare(Scene&                          scene,
         state.sources.emplace(key, std::move(entry));
     }
 
+    // Once all of them are open, because every one seeks on a thread of its own.
+    const auto deadline = std::chrono::steady_clock::now() + kSuspendedSeekLimit;
+    for (const auto& key : state.suspended) {
+        const auto found = state.sources.find(key);
+        if (found == state.sources.end()) continue;
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+        if (! found->second.source->waitForClock(std::max(left, std::chrono::milliseconds::zero()))) {
+            LOG_INFO("video texture \"%s\" did not reach the scene's clock in time", key.c_str());
+        }
+    }
+
     state.publishSourceIdentity();
     return true;
 }
@@ -624,7 +645,21 @@ void MetalVideoTextures::hold()
     release();
 }
 
-void MetalVideoTextures::closeHeld() { m_state->held.clear(); }
+void MetalVideoTextures::suspend()
+{
+    auto& state = *m_state;
+    state.suspended.clear();
+    for (const auto& [key, entry] : state.sources) {
+        if (entry.source) state.suspended.insert(key);
+    }
+    release();
+}
+
+void MetalVideoTextures::closeHeld()
+{
+    m_state->held.clear();
+    m_state->suspended.clear();
+}
 
 bool MetalVideoTextures::owns(const std::string& key) const
 {

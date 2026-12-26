@@ -1335,6 +1335,7 @@ OWE_PROPERTY_ACCESSOR(owe_property_horizontal_flip, PROPERTY_HORIZONTAL_FLIP)
 OWE_PROPERTY_ACCESSOR(owe_property_audio_response_enabled, PROPERTY_AUDIO_RESPONSE_ENABLED)
 OWE_PROPERTY_ACCESSOR(owe_property_media_integration_enabled, PROPERTY_MEDIA_INTEGRATION_ENABLED)
 OWE_PROPERTY_ACCESSOR(owe_property_force_shader_refresh, PROPERTY_FORCE_SHADER_REFRESH)
+OWE_PROPERTY_ACCESSOR(owe_property_keep_loaded_while_paused, PROPERTY_KEEP_LOADED_WHILE_PAUSED)
 OWE_PROPERTY_ACCESSOR(owe_property_project_property_override_json,
                       PROPERTY_PROJECT_PROPERTY_OVERRIDE_JSON)
 OWE_PROPERTY_ACCESSOR(owe_property_project_property_reset, PROPERTY_PROJECT_PROPERTY_RESET)

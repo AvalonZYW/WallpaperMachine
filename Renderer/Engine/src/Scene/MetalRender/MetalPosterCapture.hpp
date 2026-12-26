@@ -44,6 +44,8 @@ public:
     /// Encoded.
     Outcome encodeIfRequested(id<MTLCommandBuffer> command, uint32_t width, uint32_t height,
                               MTLPixelFormat format, const EncodeComposition& encode);
+    /// Whether a capture has been encoded and has not reached the host yet.
+    [[nodiscard]] bool inFlight() const;
     [[nodiscard]] const std::string& lastError() const;
 
 private:

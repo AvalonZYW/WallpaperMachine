@@ -1753,7 +1753,9 @@ parents, visibility and scripts. An effect of more than one pass is left out.
 Desktop posters work on both backends and need no setting: each re-draws its final
 composition — fit, zoom, flip and position included — into an image of its own only
 when a poster is requested, including while the scene is idle or paused. The
-Compatibility drawable is therefore only ever rendered to, never read back.
+Compatibility drawable is therefore only ever rendered to, never read back. A scene that
+[let go of its memory](#what-a-paused-scene-keeps) is built again for the request, drawn once
+where it stands, and lets go again.
 
 Where the picture sits is one layout shared by both backends, the pointer mapping and
 the posters. The scaling mode and the scale factor decide how large the picture is;
@@ -2675,7 +2677,9 @@ wait happens only at teardown or reconfiguration; steady frames do not wait.
 
 When a reconnect replaces the Metal layer of a paused scene, the new layer has
 no picture. The renderer draws the scene once on it without advancing the
-simulation or restarting playback. Keeping the same layer keeps its picture.
+simulation or restarting playback. Keeping the same layer keeps its picture. A scene
+that had [let go of its memory](#what-a-paused-scene-keeps) is built again for that one
+frame and lets go five seconds later.
 
 A failure before the first frame is not retried: the app is still inside its first-frame
 wait, which has its own timeout and rollback, and a retry of its own would race it. The
@@ -2958,24 +2962,12 @@ formats. After compilation, compiled `MTLLibrary` objects are released while bui
 `MTLRenderPipelineState` objects remain cached, and `CAMetalLayer` uses double
 buffering (`maximumDrawableCount = 2`).
 
-When presentation stays paused for five seconds, Native Metal marks its transient
-targets, non-heap render targets, and ref-counted `SharedImageCache` textures
-`MTLPurgeableStateVolatile`, restoring `MTLPurgeableStateNonVolatile` and re-uploading
-any macOS-reclaimed static textures before resuming. While running, static images and
-retained non-heap render targets unused for 60 consecutive frames transition to
-`MTLPurgeableStateVolatile` (`WALLPAPER_MACHINE_DORMANT_IMAGE_PURGE=0` and
-`WALLPAPER_MACHINE_DORMANT_TARGET_PURGE=0` disable). Large (`>= 256 KiB`) texture
-decode buffers and poster readbacks use anonymous `mmap`/`munmap` allocations on macOS
-so freed buffers return to the kernel without dirtying malloc magazines.
-
-The lock-screen extension keeps its renderer paused while unlocked or asleep to
-avoid a cold reload on wake; see [lock-screen memory tradeoff](lock-screen.md#how-the-surface-behaves).
-The desktop renderer still needs the textures and render targets of the active
-wallpaper. An idle control-panel benchmark cannot establish its playback memory
-usage, and the extension must be measured separately from the app coalition. Its
-Metal layer remains nonopaque so a missing drawable reveals the retained frame
-below it; that gives up the layer's opaque-compositing guarantee, and the
-WindowServer blending and energy cost has not been measured.
+While running, static images and retained non-heap render targets unused for 60 consecutive
+frames transition to `MTLPurgeableStateVolatile`
+(`WALLPAPER_MACHINE_DORMANT_IMAGE_PURGE=0` and `WALLPAPER_MACHINE_DORMANT_TARGET_PURGE=0`
+disable). Large (`>= 256 KiB`) texture decode buffers and poster readbacks use anonymous
+`mmap`/`munmap` allocations on macOS so freed buffers return to the kernel without dirtying
+malloc magazines.
 
 Closing the control panel releases its window's controller and everything the panel
 held, rather than keeping a hidden panel alive, and a hidden or minimized panel does no
@@ -2986,6 +2978,63 @@ The app records macOS memory-pressure events together with its process footprint
 the scenes it is presenting ([diagnostics](diagnostics.md#memory-pressure)). It does
 not unload, pause or stop a wallpaper on them: the footprint is for the whole process,
 so a scene cannot be singled out, and no threshold has been measured.
+
+### What a paused scene keeps
+
+Five seconds into a pause, whatever paused it, the renderer lets go of everything the scene is
+drawn with (`MetalRender::ReleaseForSuspension`): its uploaded pictures, render targets,
+geometry and uniform buffers, passes, open videos and all but the shown one of the layer's
+drawables. The `CAMetalLayer` keeps the frame it was paused on, so nothing on screen changes and
+nothing is drawn. A pause shorter than that costs nothing to end.
+
+What stays is what playback goes on from. The parsed scene keeps its scripts, particles,
+animations and clocks, a few megabytes. Of the render targets, only the ones a frame starts from
+are kept: a target that carries the previous frame, the composite of a layer that another layer
+samples, and the output of a scene that does not clear it.
+
+Resuming builds the graph again from the scene in memory, as a script that changes the layers
+does while it plays; the package is not parsed again and the shader programs are still cached.
+The next frame is the one that would have followed without the pause, byte for byte
+(`scene_suspension_test.mm`). The layer shows the paused frame until that one is presented.
+Nearly all of the time goes into decoding the scene's pictures, so four threads decode them ahead
+of the upload (`ImageDecodeAhead`); a first load still decodes them one at a time, which keeps
+its peak in memory low. A scene video opens at the head of its clip, so the first frame waits, up
+to 1.5 seconds for all of them, until each has reached the scene's clock. A scene that cannot be
+built again keeps the paused frame and is reported to the host like a failed frame.
+
+Settings and property changes made meanwhile are kept and apply when the scene resumes.
+
+Measured on 17 library scenes at 5120×2880 with two drawables, headless and composited offscreen,
+15 seconds into a pause (footprint plus what macOS may reclaim but has not):
+
+| | Kept loaded | Let go |
+| --- | --- | --- |
+| Memory while paused, median (range) | 408 MB (226–728) | 98 MB (81–204) |
+| Play to the first new frame, median (range) | 25 ms (17–26) | 96 ms (27–323) |
+| The same after a pause under five seconds | 21 ms (17–26) | 19 ms (17–25) |
+
+The frame on the layer is 57 MB of what is left. The slowest scene decodes an 8192×4096 picture. A
+synthetic scene of 16 large pictures, about 1 GB decoded, kept 82 MB and took 430–441 ms.
+
+In the app with a scene on each of two displays (5120×2880 and 4112×2658), the whole process went
+from 1,160–1,280 MB playing to 380–650 MB paused with three scenes tried on the main display.
+Resuming builds everything at once, so the footprint can pass its playing level for a second or
+two. The time to resume has not been measured in the app.
+
+A host that would rather hold the memory than build it again sets
+`owe_property_keep_loaded_while_paused`. The renderer then only marks its transient targets,
+non-heap render targets, and ref-counted `SharedImageCache` textures
+`MTLPurgeableStateVolatile` at the five-second mark, restoring `MTLPurgeableStateNonVolatile`
+and re-uploading any macOS-reclaimed static textures before resuming.
+
+The lock-screen extension is such a host: it keeps its renderer paused while unlocked or
+asleep to avoid a cold reload on wake; see [lock-screen memory tradeoff](lock-screen.md#how-the-surface-behaves).
+The desktop renderer still needs the textures and render targets of the active
+wallpaper. An idle control-panel benchmark cannot establish its playback memory
+usage, and the extension must be measured separately from the app coalition. Its
+Metal layer remains nonopaque so a missing drawable reveals the retained frame
+below it; that gives up the layer's opaque-compositing guarantee, and the
+WindowServer blending and energy cost has not been measured.
 
 ## Repeated-work reduction
 

@@ -191,6 +191,26 @@ bool ClockedVideoSource::refreshFrame(std::string* error)
     return SetError(error, "video frame is not ready");
 }
 
+bool ClockedVideoSource::waitForClock(std::chrono::milliseconds limit)
+{
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    // The refresh asks for the seek and shows what has fallen due; between two of them the
+    // decode thread is given until the next frame to be shown is there.
+    while (refreshFrame(nullptr)) {
+        std::unique_lock lock(m_mutex);
+        const double desired = currentDesiredAbsoluteLocked();
+        if (displayFrameCoversDesiredLocked(desired)) return true;
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        const bool woken = m_condition.wait_until(lock, deadline, [this, desired] {
+            return displayFrameCoversDesiredLocked(desired) || !m_last_error.empty() || m_stop_requested ||
+                   (!m_pending_frames.empty() &&
+                    m_pending_frames.front().absolute_seconds <= desired + presentationSlackSeconds());
+        });
+        if (!woken || !m_last_error.empty() || m_stop_requested) return false;
+    }
+    return false;
+}
+
 VideoTextureFrame ClockedVideoSource::currentFrame() const
 {
     std::lock_guard lock(m_mutex);

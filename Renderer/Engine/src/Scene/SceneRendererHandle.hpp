@@ -186,6 +186,10 @@ public:
     /// the last one exactly.
     void InvalidatePresentedFrame() { OWE_FORWARD_VOID(InvalidatePresentedFrame()); }
 
+    bool ReleaseForSuspension(Scene& scene) {
+        OWE_FORWARD(ReleaseForSuspension(scene));
+        return false;
+    }
     void TrimForSuspension() { OWE_FORWARD_VOID(TrimForSuspension()); }
     bool RestoreFromSuspension(Scene& scene) {
         OWE_FORWARD(RestoreFromSuspension(scene));

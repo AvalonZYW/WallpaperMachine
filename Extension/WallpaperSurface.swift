@@ -231,6 +231,11 @@ final class WallpaperSurface: LockScreenSurfaceLifecycle {
     try check(
       owe_scene_wallpaper_set_property_bool(
         renderer, owe_property_audio_response_enabled(), false))
+    // The lock screen has to move as soon as it is shown, so a paused scene here stays ready to
+    // draw. Its memory is marked for macOS to take back instead.
+    try check(
+      owe_scene_wallpaper_set_property_bool(
+        renderer, owe_property_keep_loaded_while_paused(), true))
     // The scripts' localStorage as published with this revision, read-only (plan decision I3).
     if let path = scene.sceneStoragePath, let key = scene.sceneStorageScreenKey {
       let storage = try WallpaperRuntime.asset(path)

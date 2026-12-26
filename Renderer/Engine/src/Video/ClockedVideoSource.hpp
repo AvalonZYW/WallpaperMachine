@@ -32,6 +32,7 @@ public:
     bool prime(std::string* error) override;
     bool syncPlayback(const VideoPlaybackState& state, std::string* error) override;
     bool refreshFrame(std::string* error) override;
+    bool waitForClock(std::chrono::milliseconds limit) override;
     [[nodiscard]] VideoTextureFrame currentFrame() const override;
     [[nodiscard]] bool retainCurrentFrame(VideoTextureFrame* out) const override;
     [[nodiscard]] double durationSeconds() const override;

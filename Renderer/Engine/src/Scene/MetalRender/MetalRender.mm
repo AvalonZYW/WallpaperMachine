@@ -5,7 +5,9 @@
 
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CATransaction.h>
 
+#include "ImageDecodeAhead.hpp"
 #include "MetalBackdrop.hpp"
 #include "MetalDisplayOutput.hpp"
 #include "MetalImageLevels.hpp"
@@ -2953,6 +2955,17 @@ struct MetalRender::Impl
     bool planStaticSkips(Scene& scene, const uint8_t* uniform_base);
     bool clearTargetsOnce(const Scene& scene);
     void holdTargetsForRebuild();
+    /// Whether the picture `key` holds after a frame is one the next frame starts from, so
+    /// that a graph built again for the same scene has to take it back.
+    bool carriesPictureAcrossFrames(const Scene& scene, const std::string& key) const;
+    bool releaseForSuspension(const Scene& scene);
+    void releaseSpareDrawables();
+    /// The files `releaseForSuspension` dropped the pictures of, for the compile that brings
+    /// the scene back to decode on several threads.
+    std::unordered_set<std::string>   suspended_images;
+    /// Set while such a compile prepares its passes.
+    std::unique_ptr<ImageDecodeAhead> image_decodes;
+    std::unique_ptr<ImageDecodeAhead> decodeSuspendedImages(Scene& scene);
     /// Targets held across a graph rebuild of the same scene, keyed by target name.
     std::unordered_map<std::string, id<MTLTexture>> held_targets;
     std::unordered_map<std::string, id<MTLTexture>> held_ms_targets;
@@ -2993,6 +3006,8 @@ struct MetalRender::Impl
     void                            releaseTransientResidencyState();
     bool                            targetCarriesPreviousFrame(const Scene& scene,
                                                                const std::string& key) const;
+    /// Whether `key` is the composite of a layer another layer samples.
+    static bool                     isReadLayerComposite(const Scene& scene, std::string_view key);
     void                            markPersistentKey(const std::string& key);
     void                            markPersistentFeedbackSwaps(const Scene& scene);
     bool                            pooledGroupCarriesHistory(const Scene& scene,
@@ -3287,7 +3302,8 @@ void MetalRender::Impl::refreshRenderTargetBytesGauge()
 {
     std::unordered_set<const void*> counted;
     uint64_t                        bytes = 0;
-    for (const auto* table : { &targets, &depth_targets, &ms_targets, &ms_depth_targets }) {
+    for (const auto* table : { &targets, &depth_targets, &ms_targets, &ms_depth_targets,
+                               &held_targets, &held_ms_targets }) {
         for (const auto& [key, texture] : *table) {
             (void)key;
             const void* ptr = (__bridge const void*)texture;
@@ -4108,7 +4124,7 @@ MetalRender::Impl::StaticSlots MetalRender::Impl::loadStaticSlots(
     Scene& scene, const std::string& key, id<MTLSamplerState>* sampler_out, bool compress)
 {
     if (!scene.imageParser) return {};
-    auto parsed = scene.imageParser->Parse(key);
+    auto parsed = image_decodes ? image_decodes->take(key) : scene.imageParser->Parse(key);
     if (parsed == nullptr || parsed->slots.empty()) return {};
     if (parsed->slots.front().mipmaps.empty()) return {};
 
@@ -4354,7 +4370,20 @@ void MetalRender::Impl::holdTargetsForRebuild()
             }
         }
     }
-    if (! frame_drawn) return;
+    if (! frame_drawn) {
+        // Nothing was drawn into this graph, so all it holds of the scene is what it took back
+        // from the graph before it.
+        for (const auto& [name, tex] : ms_targets) {
+            if (preserved_targets.contains((__bridge const void*)tex)) held_ms_targets.emplace(name, tex);
+        }
+        for (const auto& name : owned_targets) {
+            const auto found = targets.find(name);
+            if (found == targets.end() || purged_dormant.contains((__bridge const void*)found->second)) continue;
+            if (preserved_targets.contains((__bridge const void*)found->second))
+                held_targets.emplace(name, found->second);
+        }
+        return;
+    }
     for (const auto& [name, tex] : ms_targets) {
         if (tex == nil || purged_dormant.contains((__bridge const void*)tex)) continue;
         held_ms_targets.emplace(name, tex);
@@ -4462,8 +4491,11 @@ bool MetalRender::Impl::prepareTargets(Scene& scene)
     // Carried-over targets claim their held textures first: a link that just
     // became carried over in this rebuild inherits the source layer's composite
     // from the frame before the rebuild.
+    const std::string output = scene.ResolveRenderTargetName(SpecTex_Default);
     for (const auto& [name, target] : scene.renderTargets) {
-        if (! required.contains(name) || ! target.carriesPreviousFrame) continue;
+        // A scene that does not clear its output draws every frame over the one before.
+        const bool carried = target.carriesPreviousFrame || (! scene.clearEnabled && name == output);
+        if (! required.contains(name) || ! carried) continue;
         if (target.width <= 0 || target.height <= 0 || target_aliases.count(name) != 0) continue;
         id<MTLTexture> texture = take_held(name, target);
         if (texture == nil && IsSpecLinkTex(name)) {
@@ -5394,20 +5426,18 @@ void MetalRender::Impl::refreshPersistentHistoryTargets(const Scene& scene)
     markPersistentPooledTrades(scene);
     for (const auto& [key, tex] : targets) {
         if (tex == nil) continue;
-        if (targetCarriesPreviousFrame(scene, key)) {
-            mark_tex(tex);
-            continue;
-        }
-        const std::string_view sv(key);
-        if (! sv.starts_with(WE_IMAGE_LAYER_COMPOSITE_PREFIX)) continue;
-        const std::string_view suffix = sv.substr(WE_IMAGE_LAYER_COMPOSITE_PREFIX.size());
-        int32_t                layer_id = 0;
-        const auto [end_ptr, ec] =
-            std::from_chars(suffix.data(), suffix.data() + suffix.size(), layer_id);
-        if (ec == std::errc() && end_ptr == suffix.data() + suffix.size()) {
-            if (scene.layer_texture_sources.contains(layer_id)) mark_tex(tex);
-        }
+        if (targetCarriesPreviousFrame(scene, key) || isReadLayerComposite(scene, key)) mark_tex(tex);
     }
+}
+
+bool MetalRender::Impl::isReadLayerComposite(const Scene& scene, std::string_view key)
+{
+    if (! key.starts_with(WE_IMAGE_LAYER_COMPOSITE_PREFIX)) return false;
+    const std::string_view suffix = key.substr(WE_IMAGE_LAYER_COMPOSITE_PREFIX.size());
+    int32_t                layer_id = 0;
+    const auto [end_ptr, ec] = std::from_chars(suffix.data(), suffix.data() + suffix.size(), layer_id);
+    return ec == std::errc() && end_ptr == suffix.data() + suffix.size() &&
+           scene.layer_texture_sources.contains(layer_id);
 }
 
 void MetalRender::Impl::finalizePostTargetLayout(Scene& scene, bool rebuild_images)
@@ -5600,6 +5630,71 @@ void MetalRender::Impl::packTransientTargetsIntoHeap(Scene& scene)
         heap_backed_targets.insert((__bridge const void*)c.new_texture);
         for (const auto& key : c.keys) targets[key] = c.new_texture;
     }
+}
+
+bool MetalRender::Impl::carriesPictureAcrossFrames(const Scene& scene, const std::string& key) const
+{
+    if (targetCarriesPreviousFrame(scene, key)) return true;
+    if (! scene.clearEnabled && key == scene_output_key) return true;
+    return isReadLayerComposite(scene, key);
+}
+
+bool MetalRender::Impl::releaseForSuspension(const Scene& scene)
+{
+    // Letting go of the graph drops a poster that is still being read back.
+    if (! inited || ! graph_ready || layer == nil || poster.inFlight()) return false;
+    drainQueue();
+    holdTargetsForRebuild();
+    std::erase_if(held_targets, [&](const auto& held) {
+        return ! carriesPictureAcrossFrames(scene, held.first);
+    });
+    std::erase_if(held_ms_targets, [&](const auto& held) {
+        const auto use = multisample_use.find((__bridge const void*)held.second);
+        return use == multisample_use.end() || ! use->second.carried;
+    });
+    video.suspend();
+    backdrop.releaseImages();
+    suspended_images.clear();
+    for (const auto& [key, slots] : images) {
+        if (! slots.empty()) suspended_images.insert(key);
+    }
+    releaseGraph();
+    refreshRenderTargetBytesGauge();
+    releaseSpareDrawables();
+    return true;
+}
+
+/// The surface stands still until the scene is back, so its pictures are decoded side by side. A
+/// first load decodes them one at a time, which keeps its peak in memory low.
+std::unique_ptr<ImageDecodeAhead> MetalRender::Impl::decodeSuspendedImages(Scene& scene)
+{
+    constexpr std::size_t kThreads = 4;
+    if (suspended_images.empty() || scene.imageParser == nullptr) return nullptr;
+    std::vector<std::string> names;
+    for (const auto& desc : descriptions) {
+        if (desc.kind != MetalPassKind::CustomShader) continue;
+        for (const auto& key : desc.texture_keys) {
+            // Each once, in the order the passes ask for them.
+            if (suspended_images.erase(key) != 0) names.push_back(key);
+        }
+    }
+    suspended_images.clear();
+    if (names.size() < 2) return nullptr;
+    return std::make_unique<ImageDecodeAhead>(*scene.imageParser, std::move(names), kThreads);
+}
+
+/// A layer keeps the images it has presented from for the next frames, one of them the picture on
+/// display. A changed size makes it let go of all but that one, and setting the size back leaves
+/// the picture, its size and its place exactly as they were.
+void MetalRender::Impl::releaseSpareDrawables()
+{
+    const CGSize size = layer.drawableSize;
+    if (size.width <= 1.0 && size.height <= 1.0) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    layer.drawableSize = CGSizeMake(1.0, 1.0);
+    layer.drawableSize = size;
+    [CATransaction commit];
 }
 
 void MetalRender::Impl::trimForSuspension()
@@ -8907,6 +9002,8 @@ bool MetalRender::Impl::compile(Scene& scene, rg::RenderGraph& graph)
 
     texture_compression_applied = metal::EffectiveSceneTextureCompressionEnabled();
     prepared.resize(descriptions.size());
+    image_decodes = decodeSuspendedImages(scene);
+    AUTO_DELETER(image_decodes_done, [this]() { image_decodes.reset(); });
     uint32_t uniform_cursor = 0;
     for (std::size_t i = 0; i < descriptions.size(); ++i) {
         auto& pass            = prepared[i];
@@ -9566,6 +9663,7 @@ bool MetalRender::clearLastRenderGraph()
     @autoreleasepool {
         pImpl->held_targets.clear();
         pImpl->held_ms_targets.clear();
+        pImpl->suspended_images.clear();
         pImpl->releaseGraph();
         pImpl->video.closeHeld();
         return true;
@@ -10964,6 +11062,14 @@ PosterServiceResult MetalRender::ServicePosterRequest(Scene& scene)
             return PosterServiceResult::NotRequested;
         }
         return PosterServiceResult::Failed;
+    }
+}
+
+bool MetalRender::ReleaseForSuspension(Scene& scene)
+{
+    if (pImpl == nullptr) return false;
+    @autoreleasepool {
+        return pImpl->releaseForSuspension(scene);
     }
 }
 

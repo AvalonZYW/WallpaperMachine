@@ -763,8 +763,9 @@ is off by default, carried in backups, reset by **Reset all settings**, and conf
 Nix via `settings.playback.hideWindowsForScreenTime`.
 
 **Stop** on display sleep frees renderer memory. The wallpaper is reloaded when the
-display wakes. **Pause** keeps it loaded. In both modes — and whenever the Mac sleeps,
-the screen locks or another user takes the console — the app also withdraws all desktop
+display wakes. **Pause** keeps it loaded: a scene goes on from the same frame, though after five
+seconds it holds only [what a paused scene keeps](scene-rendering.md#what-a-paused-scene-keeps).
+In both modes — and whenever the Mac sleeps, the screen locks or another user takes the console — the app also withdraws all desktop
 windows, coverage probes, desktop widgets and notch masks for the duration of the
 unattended state and restores them on wake, unlock or return to the console.
 `WallpaperPresentationPolicy` checks `DisplayPowerProbe` on startup, wake, screen-list
@@ -822,8 +823,9 @@ two-second read.
 
 A display with a [different wallpaper for each desktop](spaces.md#keeping-each-desktops-wallpaper)
 keeps the wallpaper of each desktop the person visited loaded and paused, so coming back runs it
-on instead of loading it again. A kept wallpaper draws nothing; its cost is the memory it holds,
-plus whatever timers a kept web page that ignores the pause still runs under WebKit's inactive
+on instead of loading it again. A kept wallpaper draws nothing; its cost is the memory it holds
+(for a scene, [what a paused scene keeps](scene-rendering.md#what-a-paused-scene-keeps)), plus
+whatever timers a kept web page that ignores the pause still runs under WebKit's inactive
 scheduling. Every **Stop (free memory)** choice and the Mac's memory pressure let go of them.
 
 **After the Mac wakes** the app checks that every scene wallpaper is drawing again

@@ -73,6 +73,11 @@ void MetalPosterCapture::invalidate()
     state_->in_flight.store(false, std::memory_order_release);
 }
 
+bool MetalPosterCapture::inFlight() const
+{
+    return state_->in_flight.load(std::memory_order_acquire);
+}
+
 MetalPosterCapture::Outcome MetalPosterCapture::fail(std::string message)
 {
     last_error_ = std::move(message);

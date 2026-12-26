@@ -65,7 +65,9 @@ for using the wallpaper as the macOS desktop picture, which stays locked while t
 lock screen is requested ([desktop picture](desktop-picture.md#leaving-macoss-own-wallpaper-alone)).
 
 Once settled, the surface pauses its renderer while retaining scene state, textures
-and device allocations, and reads the held frame back. That frame is committed
+and device allocations (it opts out of the desktop's
+[release while paused](scene-rendering.md#what-a-paused-scene-keeps)), and reads the held frame
+back. That frame is committed
 beneath the nonopaque Metal layer (no implicit animation) before readiness is
 acknowledged, so there are real wallpaper pixels when a drawable is not yet
 available or is reclaimed across sleep; later drawables cover it without a timed
