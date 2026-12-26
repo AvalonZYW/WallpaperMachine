@@ -238,9 +238,11 @@ Each poster is a second decode of a few frames and is counted as
   ([spaces.md](spaces.md#poster-ownership-and-late-frames), which must confirm its
   context) are not affected. The resume's settle captures cover only the surfaces that
   were retaken, and nothing is scheduled when none were. A frame that a paused or
-  covered surface answers with is the one it kept, so it does not settle its poster: a
-  request that asks such a surface while its display is paused leaves the
-  resume to retake it. The debug log notes the displays whose poster was kept.
+  covered surface answers with is the one it kept, or for a scene that let go of its
+  memory that frame [drawn again](#when-a-poster-is-taken). Neither shows the wallpaper
+  playing, so it does not settle its poster: a request that asks such a surface while its
+  display is paused leaves the resume to retake it. The debug log notes the displays whose
+  poster was kept.
 - **A frame nobody asked for.** A renderer sends its first frame unasked. On a surface
   whose poster has settled, and which no settle capture is still to ask, it is
   dropped: a renderer started again in the same window draws the same wallpaper, and
