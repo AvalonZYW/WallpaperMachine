@@ -3005,8 +3005,10 @@ The next frame is the one that would have followed without the pause, byte for b
 Nearly all of the time goes into decoding the scene's pictures, so four threads decode them ahead
 of the upload (`ImageDecodeAhead`); a first load still decodes them one at a time, which keeps
 its peak in memory low. A scene video opens at the head of its clip, so the first frame waits, up
-to 1.5 seconds for all of them, until each has reached the scene's clock. A scene that cannot be
-built again keeps the paused frame and is reported to the host like a failed frame.
+to 1.5 seconds for all of them, until each has reached the scene's clock. One that needs longer,
+as a 4K clip at 60 frames a second with ten seconds between keyframes can, shows the head of its
+clip until it gets there. A scene that cannot be built again keeps the paused frame and is
+reported to the host like a failed frame.
 
 Settings and property changes made meanwhile are kept and apply when the scene resumes.
 

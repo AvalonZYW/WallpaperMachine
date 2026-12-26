@@ -143,6 +143,21 @@ struct PosterProbe
         }
         if (poke) poke();
     }
+    int Asked()
+    {
+        std::scoped_lock lock(mutex);
+        return asked;
+    }
+    int Delivered()
+    {
+        std::scoped_lock lock(mutex);
+        return delivered;
+    }
+    std::vector<uint8_t> Pixels()
+    {
+        std::scoped_lock lock(mutex);
+        return pixels;
+    }
     bool WaitAsked(int count)
     {
         std::unique_lock lock(mutex);
@@ -426,15 +441,10 @@ public:
     /// The picture the host is given when it asks for one now.
     std::vector<uint8_t> TakePoster()
     {
-        int delivered = 0;
-        {
-            std::scoped_lock lock(m_poster->mutex);
-            delivered = m_poster->delivered;
-        }
+        const int delivered = m_poster->Delivered();
         m_poster->Request(true);
         EXPECT_TRUE(m_poster->WaitDelivered(delivered + 1)) << "the host was given no picture";
-        std::scoped_lock lock(m_poster->mutex);
-        return m_poster->pixels;
+        return m_poster->Pixels();
     }
 
     bool FirstFrameSeen()
@@ -1052,7 +1062,7 @@ TEST_F(UnchangedPresent, APosterOfAPausedSceneThatLetGoIsThePictureOnTheLayer)
 }
 
 // A still that cannot be made is no reason to stop a scene that is only paused: nothing is
-// reported, the next request is answered, and the scene plays on.
+// reported, the request stays open for the next wake, and the scene plays on.
 TEST_F(UnchangedPresent, APosterThatCannotBeDrawnLeavesThePausedSceneAsItWas)
 {
     FailureProbe     failures;
@@ -1065,13 +1075,19 @@ TEST_F(UnchangedPresent, APosterThatCannotBeDrawnLeavesThePausedSceneAsItWas)
     ASSERT_TRUE(running.WaitUntilLetGo());
     const auto paused = running.Read();
 
-    auto& faults = SceneBackendFaults::Instance();
+    auto&     faults    = SceneBackendFaults::Instance();
+    const int delivered = running.poster().Delivered();
     faults.Arm(SceneBackendFault::NativeCompile, "forced compile failure");
     running.poster().Request(true);
-    EXPECT_EQ(running.TakePoster(), shown);
+    // Nobody asks again: this wake comes after the attempt that failed, and is answered only
+    // when that one left the request open.
+    running.poster().Wake();
+    ASSERT_TRUE(running.poster().WaitDelivered(delivered + 1)) << "the request was lost";
     EXPECT_FALSE(faults.Consume(SceneBackendFault::NativeCompile).has_value())
         << "no compile failed, so nothing is shown here";
     EXPECT_TRUE(running.WaitUntilLetGo());
+    EXPECT_EQ(running.poster().Delivered(), delivered + 1);
+    EXPECT_EQ(running.poster().Pixels(), shown);
     EXPECT_FALSE(running.wallpaper().sceneBackendSelection().failed());
     EXPECT_EQ(running.wallpaper().surfaceHealth().stop_reason, SurfaceStopReason::Running);
     EXPECT_EQ(running.Read()[OWE_RC_RENDER_FAILURES], 0u);
@@ -1098,13 +1114,11 @@ TEST_F(UnchangedPresent, AWakeForAnAnsweredPosterDoesNotBuildAScenePausedForLong
     // The first compile from here on takes the fault.
     auto& faults = SceneBackendFaults::Instance();
     faults.Arm(SceneBackendFault::NativeCompile, "a graph was built");
-    int asked = 0;
-    {
-        std::scoped_lock lock(running.poster().mutex);
-        asked = running.poster().asked;
-    }
+    const int asked = running.poster().Asked();
+    // Wakes are handled one after the other, so the first is over when the second one asks.
     running.poster().Wake();
-    EXPECT_TRUE(running.poster().WaitAsked(asked + 1));
+    running.poster().Wake();
+    ASSERT_TRUE(running.poster().WaitAsked(asked + 2));
     EXPECT_TRUE(faults.Consume(SceneBackendFault::NativeCompile).has_value());
     EXPECT_FALSE(running.TakePoster().empty());
 }
