@@ -367,11 +367,16 @@ extension SetupPackService {
 }
 
 private struct RawPackDepthScanner {
-    let maximumDepth: Int
-    let oversizedError: () -> SetupPackFailure
+    private let maximumDepth: Int
+    private let oversizedError: () -> SetupPackFailure
     private var depth = 0
     private var inString = false
     private var escaped = false
+
+    init(maximumDepth: Int, oversizedError: @escaping () -> SetupPackFailure) {
+        self.maximumDepth = maximumDepth
+        self.oversizedError = oversizedError
+    }
 
     mutating func step(_ byte: UInt8) throws {
         if inString {

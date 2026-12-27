@@ -477,10 +477,10 @@ extension SyncFolderService {
 
 /// Streaming O(n) / O(1)-space UTF-8 JSON depth and value-node counter.
 private struct LinearJSONStructureScanner {
-    let maximumDepth: Int
-    let maximumNodes: Int
-    let oversizedError: () -> SyncFolderFailure
-    let malformedError: () -> SyncFolderFailure
+    private let maximumDepth: Int
+    private let maximumNodes: Int
+    private let oversizedError: () -> SyncFolderFailure
+    private let malformedError: () -> SyncFolderFailure
 
     private var depth = 0
     private var nodes = 0
@@ -488,6 +488,18 @@ private struct LinearJSONStructureScanner {
     private var escaped = false
     private var inPrimitive = false
     private var justClosedString = false
+
+    init(
+        maximumDepth: Int,
+        maximumNodes: Int,
+        oversizedError: @escaping () -> SyncFolderFailure,
+        malformedError: @escaping () -> SyncFolderFailure
+    ) {
+        self.maximumDepth = maximumDepth
+        self.maximumNodes = maximumNodes
+        self.oversizedError = oversizedError
+        self.malformedError = malformedError
+    }
 
     mutating func scan(_ data: Data) throws {
         for byte in data {

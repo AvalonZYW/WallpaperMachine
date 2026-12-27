@@ -86,6 +86,22 @@ final class PortableSetupSupportTests: XCTestCase {
         XCTAssertEqual(preview.notes, built.report.notes)
     }
 
+    func testEachImportStartsWithFreshCountersAndIgnoresBracketsInEscapedStrings() throws {
+        let root = FileManager.default.temporaryDirectory
+        let pack = SetupPackService(supportRoot: root, limits: .init(maximumJSONDepth: 6))
+        let sync = SyncFolderService(supportRoot: root, limits: .init(maximumJSONDepth: 6))
+        let invalid = Data(#"{"widgets":[[[[[[[]]]]]]]}"#.utf8)
+        XCTAssertThrowsError(try pack.parseAndValidate(data: invalid))
+        XCTAssertThrowsError(try sync.parseAndValidate(data: invalid))
+
+        let name = #"Desk "quoted" [[[[[[[[[ {"#
+        let encoder = PortableSetupCodec.makeEncoder()
+        let packData = try encoder.encode(SetupPackDocument(name: name))
+        let syncData = try encoder.encode(SyncFolderSnapshot(deviceName: name))
+        XCTAssertEqual(try pack.parseAndValidate(data: packData).document.name, name)
+        XCTAssertEqual(try sync.parseAndValidate(data: syncData).snapshot.deviceName, name)
+    }
+
     func testDefaultFlagsCannotCarryExternalFileReferencesAcrossPortableFormats() throws {
         let root = FileManager.default.temporaryDirectory
         let pack = SetupPackService(supportRoot: root)
