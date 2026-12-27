@@ -80,11 +80,11 @@ extension AppDelegate {
             }
             return
         }
-        let sync = try DesktopWallpaperSync(folder: ClientPaths.desktopPostersURL,
+        guard let sync = try DesktopWallpaperSync(folder: ClientPaths.desktopPostersURL,
             scope: { [weak self] display in self?.desktopPosterScope(display) ?? .all },
             retainedDisplays: { [weak self] in self?.retainedSpacePosterDisplays() ?? [] },
             beforeDesktopChange: { [weak self] in self?.desktopSpaces?.refresh() },
-            excludedWindows: { [weak self] in self?.keptWallpaperWindows() ?? [] })
+            excludedWindows: { [weak self] in self?.keptWallpaperWindows() ?? [] }) else { return }
         desktopWallpaperSync = sync
         sync.canCapture = { [weak self] surface in
             guard let policy = self?.presentationPolicy else { return true }
@@ -140,7 +140,10 @@ extension AppDelegate {
         if let running = desktopWallpaperSync {
             sync = running
         } else if DesktopWallpaperLedger.needsRecovery(in: folder, afterNativeRecovery: afterNativeRecovery) {
-            do { sync = try DesktopWallpaperSync(folder: folder) } catch {
+            do {
+                guard let recovery = try DesktopWallpaperSync(folder: folder) else { return }
+                sync = recovery
+            } catch {
                 lastError = error
                 AppLog.error("Desktop picture could not be restored: \(error.localizedDescription)")
                 return

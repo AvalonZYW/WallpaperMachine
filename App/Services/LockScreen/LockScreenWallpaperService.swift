@@ -100,12 +100,15 @@ final class LockScreenWallpaperService {
   @ObservationIgnored private var rendererFailure: String?
   @ObservationIgnored private let displaysAreAway: () -> Bool
 
-  convenience init(
+  convenience init?(
     bridge: WallpaperBridge, contentRevision: @escaping () -> UInt64 = { 0 },
     renderScale: @escaping @MainActor () -> Double = { 1.0 },
     language: (@MainActor () -> String)? = nil,
     playlistResolver: LockScreenPlaylistResolver? = nil
   ) {
+    // Both recovery on launch and clearing the extension manifest on quit affect every copy.
+    // Returning no live service also prevents the app delegate from starting the shared feed.
+    guard ClientPaths.isolatedHome() == nil else { return nil }
     let registration = LockScreenExtensionRegistration(processes: .live)
     let manifestCache = SmartPlaylistManifestCache(libraryURL: ClientPaths.libraryURL)
     let resolver = playlistResolver ?? LockScreenPlaylistResolver(

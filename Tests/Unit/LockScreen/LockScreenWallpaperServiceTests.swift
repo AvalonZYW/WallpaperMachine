@@ -47,6 +47,22 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
   }
 
   @MainActor
+  func testIsolatedHomeCannotCreateTheLiveNativeOrDesktopWallpaperProviders() throws {
+    XCTAssertEqual(ClientPaths.isolatedHome()?.path, home.path)
+    let bridge = WallpaperBridge(noPointer: .init())
+    XCTAssertNil(LockScreenWallpaperService(bridge: bridge))
+    XCTAssertNil(try DesktopWallpaperSync(folder: ClientPaths.desktopPostersURL))
+
+    let preferences = PlaybackPreferences(defaults: defaults)
+    preferences.writesDesktopPicture = true
+    let app = AppDelegate(desktopPicturePreferences: preferences)
+    try app.startDesktopWallpaperSync()
+    XCTAssertNil(app.desktopWallpaperSync)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: ClientPaths.desktopPostersURL.path))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: ClientPaths.lockScreenURL.path))
+  }
+
+  @MainActor
   private func scheduleMonitor(_ callback: @escaping @MainActor () -> Void) -> Timer {
     // A real Timer, deliberately never registered with a run loop.
     let timer = Timer(timeInterval: 2, repeats: true) { _ in
