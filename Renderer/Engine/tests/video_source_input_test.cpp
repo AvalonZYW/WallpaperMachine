@@ -614,43 +614,71 @@ TEST(VideoSourceClockSlowDecoder, ASlowDecoderKeepsToTheClockByLeavingOutLatePic
     EXPECT_EQ(source.sourceStats().seek_requests, 0u) << "the source sought ahead to catch up";
 }
 
-// This clip usually plays at 30 fps, but the picture at six seconds lasts half a second.
-// A second mode simulates the decoder dropping exactly that picture on a seek.
-class IrregularSeekDecoder final : public VideoFrameBackend {
+// A seek can take time to reach its target, land on a picture held from 6.0 to 6.5 seconds,
+// or lose that picture and deliver only the next one.
+enum class SeekLanding { Delayed, LongFrame, MissingFrame };
+
+class SeekDecoder final : public VideoFrameBackend {
 public:
-    explicit IrregularSeekDecoder(bool drop) : m_drop(drop) {}
-    bool open(std::string*) override { return true; }
-    StreamInfo streamInfo() const override { return { 10.0, 1.0 / 30.0, 1.0 / 30.0 }; }
+    static constexpr auto kSeekTime = std::chrono::milliseconds(600);
+
+    explicit SeekDecoder(SeekLanding landing)
+        : m_landing(landing), m_fps(landing == SeekLanding::Delayed ? 60 : 30) {}
+
+    bool       open(std::string*) override { return true; }
+    StreamInfo streamInfo() const override { return { 10.0, 1.0 / m_fps, 1.0 / m_fps }; }
     Decode decodeNext(double, DecodedPosition* position, std::string*) override {
+        if (m_delayed) {
+            m_delayed = false;
+            const auto until = std::chrono::steady_clock::now() + kSeekTime;
+            while (std::chrono::steady_clock::now() < until) {
+                if (m_cancelled.load()) return Decode::Cancelled;
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        }
         if (m_cancelled.load()) return Decode::Cancelled;
-        position->pts_seconds = static_cast<double>(m_next % 300) / 30.0;
+        const auto index = m_next % (10 * m_fps);
+        position->pts_seconds = static_cast<double>(index) / m_fps;
         position->loop_index  = loopIndex();
-        m_next += m_next % 300 == 180 ? 15 : 1;
+        m_next += m_landing == SeekLanding::LongFrame && index == 6 * m_fps ? m_fps / 2 : 1;
         return Decode::Frame;
     }
     bool takeFrame(VideoTextureFrame* out, std::string* error) override {
         CVPixelBufferRef pixels = nullptr;
         if (CVPixelBufferCreate(kCFAllocatorDefault, 16, 16, kCVPixelFormatType_32BGRA, nullptr, &pixels) !=
-            kCVReturnSuccess) return false;
+            kCVReturnSuccess) {
+            *error = "no pixel buffer";
+            return false;
+        }
         return AdoptPixelBufferAsVideoFrame(pixels, out, error);
     }
     void discardFrame() override {}
-    bool seek(double, uint64_t loop, std::string*) override {
-        m_next = loop * 300 + (m_drop ? 195 : 179);
+    bool seek(double wrapped_seconds, uint64_t loop_index, std::string*) override {
+        m_next = loop_index * 10 * m_fps;
+        switch (m_landing) {
+        case SeekLanding::Delayed:
+            m_next += static_cast<uint64_t>(std::floor(wrapped_seconds * m_fps));
+            m_delayed = true;
+            break;
+        case SeekLanding::LongFrame: m_next += 6 * m_fps - 1; break;
+        case SeekLanding::MissingFrame: m_next += 6 * m_fps + m_fps / 2; break;
+        }
         return true;
     }
-    uint64_t loopIndex() const override { return m_next / 300; }
+    uint64_t loopIndex() const override { return m_next / (10 * m_fps); }
     void cancel() override { m_cancelled.store(true); }
     void close() override {}
 
 private:
-    const bool        m_drop;
+    const SeekLanding m_landing;
+    const uint64_t    m_fps;
     uint64_t          m_next { 0 };
+    bool              m_delayed { false };
     std::atomic<bool> m_cancelled { false };
 };
 
 TEST(VideoSourceClockIrregularSeek, TheLastFrameBeforeAGapIsHeldUntilTheNextOneIsDue) {
-    ClockedVideoSource source(std::make_unique<IrregularSeekDecoder>(false), "irregular seek");
+    ClockedVideoSource source(std::make_unique<SeekDecoder>(SeekLanding::LongFrame), "irregular seek");
     std::string error;
     ASSERT_TRUE(source.prime(&error)) << error;
     ASSERT_TRUE(source.syncPlayback({ true, 1.0f, 6.2 }, &error)) << error;
@@ -663,7 +691,7 @@ TEST(VideoSourceClockIrregularSeek, TheLastFrameBeforeAGapIsHeldUntilTheNextOneI
 }
 
 TEST(VideoSourceClockIrregularSeek, ASeekThatMissesTheTargetDoesNotValidateTheOldFrame) {
-    ClockedVideoSource source(std::make_unique<IrregularSeekDecoder>(true), "dropped seek");
+    ClockedVideoSource source(std::make_unique<SeekDecoder>(SeekLanding::MissingFrame), "dropped seek");
     std::string error;
     ASSERT_TRUE(source.prime(&error)) << error;
     ASSERT_TRUE(source.syncPlayback({ true, 1.0f, 6.2 }, &error)) << error;
@@ -674,71 +702,12 @@ TEST(VideoSourceClockIrregularSeek, ASeekThatMissesTheTargetDoesNotValidateTheOl
     EXPECT_DOUBLE_EQ(source.currentFrame().pts_seconds, 6.5);
 }
 
-/// A decoder that plays at once but takes `kSeekTime` to deliver the first picture after a seek,
-/// as one does that has to decode a long group of pictures from its keyframe up to the target.
-class SlowSeekDecoder final : public VideoFrameBackend {
-public:
-    static constexpr double   kPassSeconds = 10.0;
-    static constexpr uint64_t kPassFrames  = 600;
-    static constexpr auto     kSeekTime    = std::chrono::milliseconds(600);
-
-    bool       open(std::string*) override { return true; }
-    StreamInfo streamInfo() const override { return { kPassSeconds, 1.0 / 60.0, 1.0 / 60.0 }; }
-    Decode     decodeNext(double, DecodedPosition* position, std::string* error) override {
-        if (m_sought) {
-            m_sought = false;
-            const auto until = std::chrono::steady_clock::now() + kSeekTime;
-            while (std::chrono::steady_clock::now() < until) {
-                if (m_cancelled.load()) return Decode::Cancelled;
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            }
-        }
-        if (m_cancelled.load()) return Decode::Cancelled;
-        const uint64_t index = m_next++;
-        CVPixelBufferRef pixels = nullptr;
-        if (CVPixelBufferCreate(kCFAllocatorDefault, 16, 16, kCVPixelFormatType_32BGRA, nullptr, &pixels) !=
-            kCVReturnSuccess) {
-            *error = "no pixel buffer";
-            return Decode::Failed;
-        }
-        m_pixels              = pixels;
-        position->pts_seconds = static_cast<double>(index % kPassFrames) / 60.0;
-        position->loop_index  = index / kPassFrames;
-        return Decode::Frame;
-    }
-    bool takeFrame(VideoTextureFrame* out, std::string* error) override {
-        void* pixels = m_pixels;
-        m_pixels     = nullptr;
-        return AdoptPixelBufferAsVideoFrame(pixels, out, error);
-    }
-    void discardFrame() override {
-        if (m_pixels != nullptr) CFRelease(m_pixels);
-        m_pixels = nullptr;
-    }
-    bool seek(double wrapped_seconds, uint64_t loop_index, std::string*) override {
-        discardFrame();
-        m_next   = loop_index * kPassFrames + static_cast<uint64_t>(std::floor(wrapped_seconds * 60.0));
-        m_sought = true;
-        return true;
-    }
-    uint64_t loopIndex() const override { return m_next / kPassFrames; }
-    void     skipDisposableBefore(double) override {}
-    void     cancel() override { m_cancelled.store(true); }
-    void     close() override { discardFrame(); }
-
-private:
-    uint64_t          m_next { 0 };
-    bool              m_sought { false };
-    void*             m_pixels { nullptr };
-    std::atomic<bool> m_cancelled { false };
-};
-
 // A script that sends its clip back to the start (to loop or replay it) moves the clock back
 // past the picture shown. The seek that fetches the start takes as long as decoding from its
 // keyframe does, and every draw meanwhile goes on with the picture that was shown: a draw that
 // waited for the seek held every layer of the scene still for that long (up to two seconds).
 TEST(VideoSourceClockSlowSeek, AClockSentBackKeepsThePictureShownUntilTheSeekDelivers) {
-    ClockedVideoSource source(std::make_unique<SlowSeekDecoder>(), "slow seek");
+    ClockedVideoSource source(std::make_unique<SeekDecoder>(SeekLanding::Delayed), "slow seek");
     std::string        error;
     ASSERT_TRUE(source.prime(&error)) << error;
     // Played on, a frame at a time, to 3 seconds without a seek.
@@ -753,7 +722,7 @@ TEST(VideoSourceClockSlowSeek, AClockSentBackKeepsThePictureShownUntilTheSeekDel
     // Back to the start, then a draw every few milliseconds while the seek is made.
     const auto sent_back = std::chrono::steady_clock::now();
     auto       longest   = std::chrono::steady_clock::duration::zero();
-    while (std::chrono::steady_clock::now() - sent_back < SlowSeekDecoder::kSeekTime / 2) {
+    while (std::chrono::steady_clock::now() - sent_back < SeekDecoder::kSeekTime / 2) {
         const auto draw = std::chrono::steady_clock::now();
         ASSERT_TRUE(source.syncPlayback(VideoPlaybackState { false, 1.0f, 0.0 }, &error)) << error;
         ASSERT_TRUE(source.refreshFrame(&error)) << error;
