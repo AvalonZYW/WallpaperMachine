@@ -263,6 +263,13 @@ Each poster is a second decode of a few frames and is counted as
   after that read finishes. A successful read needs no readiness retry; closing or
   parking the surface drops its pending demand. This adds no timer and never resumes
   a paused or covered clip.
+- **Web pages and lock-screen requests.** A web page can finish painting in
+  an existing window. Its host requests a full refresh to settle the page and
+  reuse matching posters. While an animated lock screen is preparing, the app
+  holds host and snapshot requests. If preparation fails or the user cancels it
+  before the extension takes the desktop, one refresh checks all current windows
+  and restores pictures on displays whose windows closed. After a successful
+  handoff, the provider returns the desktop through its normal restoration path.
 - **A wallpaper comes back with the same look.** A playlist turning back to a
   wallpaper, a switch back, or another display's change retaking every poster would
   take it three times again, each a readback, an encode and a new file macOS keeps

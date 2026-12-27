@@ -653,13 +653,20 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
       selection: LockScreenWallpaperSelection(storeURL: store, journalURL: journal, reload: {}),
       exchange: exchange, defaults: defaults, scheduleMonitor: scheduleMonitor,
       displayUUID: { _ in "one" })
-    service.beforeActivation = { try await sleeper.sleep(.seconds(1)) }
+    var refreshes = 0
+    service.beforeActivation = { [weak service] in
+      service?.deferDesktopRefresh { refreshes += 1 }
+      try await sleeper.sleep(.seconds(1))
+    }
     service.setEnabled(true)
     await sleeper.waitUntilPending()
+    service.deferDesktopRefresh { refreshes += 1 }
+    XCTAssertEqual(refreshes, 0)
     XCTAssertEqual(try Data(contentsOf: store), original)
     XCTAssertFalse(FileManager.default.fileExists(atPath: journal.path))
     service.setEnabled(false)
     await waitFor("cancelled native handoff") { !service.isBusy }
+    XCTAssertEqual(refreshes, 1, "The suspended poster sync resumes once, even without a provider handoff")
     XCTAssertFalse(service.isEnabled)
     XCTAssertFalse(service.ownsDesktopProvider)
     XCTAssertEqual(try Data(contentsOf: store), original)
@@ -706,6 +713,7 @@ final class LockScreenWallpaperServiceTests: XCTestCase {
     let responder = readinessResponder()
     defer { responder.cancel() }
     service.setEnabled(true)
+    service.deferDesktopRefresh { XCTFail("A successful handoff resumes through afterDeactivation only") }
     await waitFor("the lock screen provider to enable") { service.isEnabled }
     XCTAssertTrue(service.isEnabled)
     XCTAssertTrue(service.ownsDesktopProvider)
