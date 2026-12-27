@@ -162,8 +162,10 @@ it. A web wallpaper the host has suspended (covered, or paused after its first f
 answers from the frame it kept when its view left the window tree, since WebKit does
 not promise a snapshot of a detached view (an edit made while it is paused draws in
 the window first, and the frame is kept again); a page not yet detached is
-snapshotted live. The first ready frame goes to every native desktop of the display
-at once, without visiting them, except on a display with a
+snapshotted live. A scene that let go of its memory while paused
+[draws that frame again](scene-rendering.md#what-a-paused-scene-keeps), so a change made
+since the pause can show in the poster before it shows on screen. The first ready frame goes
+to every native desktop of the display at once, without visiting them, except on a display with a
 [different wallpaper for each desktop](spaces.md), where it goes to the current desktop
 and every other desktop gets the saved poster of its own wallpaper.
 
@@ -236,9 +238,10 @@ Each poster is a second decode of a few frames and is counted as
   ([spaces.md](spaces.md#poster-ownership-and-late-frames), which must confirm its
   context) are not affected. The resume's settle captures cover only the surfaces that
   were retaken, and nothing is scheduled when none were. A frame that a paused or
-  covered surface answers with is the one it kept, so it does not settle its poster: a
-  request that asks such a surface while its display is paused leaves the
-  resume to retake it. The debug log notes the displays whose poster was kept.
+  covered surface answers with is the one it kept, or for most scenes that let go of their
+  memory that frame [drawn again](#when-a-poster-is-taken). Neither shows the wallpaper
+  playing, so an answer that arrives before the resume does not settle its poster, and the
+  resume retakes it. The debug log notes the displays whose poster was kept.
 - **A frame nobody asked for.** A renderer sends its first frame unasked. On a surface
   whose poster has settled, and which no settle capture is still to ask, it is
   dropped: a renderer started again in the same window draws the same wallpaper, and

@@ -614,6 +614,66 @@ TEST(VideoSourceClockSlowDecoder, ASlowDecoderKeepsToTheClockByLeavingOutLatePic
     EXPECT_EQ(source.sourceStats().seek_requests, 0u) << "the source sought ahead to catch up";
 }
 
+// This clip usually plays at 30 fps, but the picture at six seconds lasts half a second.
+// A second mode simulates the decoder dropping exactly that picture on a seek.
+class IrregularSeekDecoder final : public VideoFrameBackend {
+public:
+    explicit IrregularSeekDecoder(bool drop) : m_drop(drop) {}
+    bool open(std::string*) override { return true; }
+    StreamInfo streamInfo() const override { return { 10.0, 1.0 / 30.0, 1.0 / 30.0 }; }
+    Decode decodeNext(double, DecodedPosition* position, std::string*) override {
+        if (m_cancelled.load()) return Decode::Cancelled;
+        position->pts_seconds = static_cast<double>(m_next % 300) / 30.0;
+        position->loop_index  = loopIndex();
+        m_next += m_next % 300 == 180 ? 15 : 1;
+        return Decode::Frame;
+    }
+    bool takeFrame(VideoTextureFrame* out, std::string* error) override {
+        CVPixelBufferRef pixels = nullptr;
+        if (CVPixelBufferCreate(kCFAllocatorDefault, 16, 16, kCVPixelFormatType_32BGRA, nullptr, &pixels) !=
+            kCVReturnSuccess) return false;
+        return AdoptPixelBufferAsVideoFrame(pixels, out, error);
+    }
+    void discardFrame() override {}
+    bool seek(double, uint64_t loop, std::string*) override {
+        m_next = loop * 300 + (m_drop ? 195 : 179);
+        return true;
+    }
+    uint64_t loopIndex() const override { return m_next / 300; }
+    void cancel() override { m_cancelled.store(true); }
+    void close() override {}
+
+private:
+    const bool        m_drop;
+    uint64_t          m_next { 0 };
+    std::atomic<bool> m_cancelled { false };
+};
+
+TEST(VideoSourceClockIrregularSeek, TheLastFrameBeforeAGapIsHeldUntilTheNextOneIsDue) {
+    ClockedVideoSource source(std::make_unique<IrregularSeekDecoder>(false), "irregular seek");
+    std::string error;
+    ASSERT_TRUE(source.prime(&error)) << error;
+    ASSERT_TRUE(source.syncPlayback({ true, 1.0f, 6.2 }, &error)) << error;
+    ASSERT_TRUE(source.waitForClock(std::chrono::seconds(2)));
+    EXPECT_DOUBLE_EQ(source.currentFrame().pts_seconds, 6.0);
+    ASSERT_TRUE(source.syncPlayback({ true, 1.0f, 6.5 }, &error)) << error;
+    ASSERT_TRUE(source.waitForClock(std::chrono::seconds(2)));
+    EXPECT_DOUBLE_EQ(source.currentFrame().pts_seconds, 6.5);
+    EXPECT_EQ(source.sourceStats().seek_requests, 1u);
+}
+
+TEST(VideoSourceClockIrregularSeek, ASeekThatMissesTheTargetDoesNotValidateTheOldFrame) {
+    ClockedVideoSource source(std::make_unique<IrregularSeekDecoder>(true), "dropped seek");
+    std::string error;
+    ASSERT_TRUE(source.prime(&error)) << error;
+    ASSERT_TRUE(source.syncPlayback({ true, 1.0f, 6.2 }, &error)) << error;
+    EXPECT_FALSE(source.waitForClock(std::chrono::milliseconds(250)));
+    EXPECT_DOUBLE_EQ(source.currentFrame().pts_seconds, 0.0);
+    ASSERT_TRUE(source.syncPlayback({ true, 1.0f, 6.5 }, &error)) << error;
+    ASSERT_TRUE(source.waitForClock(std::chrono::seconds(2)));
+    EXPECT_DOUBLE_EQ(source.currentFrame().pts_seconds, 6.5);
+}
+
 /// A decoder that plays at once but takes `kSeekTime` to deliver the first picture after a seek,
 /// as one does that has to decode a long group of pictures from its keyframe up to the target.
 class SlowSeekDecoder final : public VideoFrameBackend {
@@ -830,6 +890,34 @@ TEST_F(VideoSourceClock, AReopenedSourceIsSoughtToTheClockOnceAndLeftToLand) {
     EXPECT_EQ(looping->sourceStats().seek_requests, 1u);
 }
 
+// A scene that comes back from a long pause is not shown before its videos are where they were,
+// so there the open is followed by a wait for the seek. It is bounded: a decoder that takes
+// longer leaves the head of the clip on offer, as every other open does.
+TEST_F(VideoSourceClock, AReopenedSourceCanBeWaitedForUntilItIsAtTheClock) {
+    auto source = Open("waited-for.mp4", 10);
+    ASSERT_NE(source, nullptr);
+    std::string error;
+    ASSERT_TRUE(source->prime(&error)) << error;
+    // Nothing to wait for at the head, where an opened source is.
+    ASSERT_TRUE(source->syncPlayback(VideoPlaybackState { true, 1.0f, 0.0 }, &error)) << error;
+    EXPECT_TRUE(source->waitForClock(std::chrono::milliseconds(0)));
+
+    ASSERT_TRUE(source->syncPlayback(VideoPlaybackState { true, 1.0f, 6.5 }, &error)) << error;
+    EXPECT_FALSE(source->waitForClock(std::chrono::milliseconds(0))) << "it did not say the time had run out";
+    EXPECT_NEAR(source->currentFrame().pts_seconds, 0.0, 0.1);
+    EXPECT_TRUE(source->waitForClock(std::chrono::seconds(5)));
+    EXPECT_NEAR(source->currentFrame().pts_seconds, 6.5, 0.05);
+    EXPECT_EQ(source->sourceStats().seek_requests, 1u) << "the wait sent the decoder back again";
+
+    // A clock on a frame's first moment asks for that frame. The one before it ends there, and
+    // is what a seek decodes first.
+    for (const double clock : { 2.0, 8.5, 1.0, 5.0, 3.5 }) {
+        ASSERT_TRUE(source->syncPlayback(VideoPlaybackState { true, 1.0f, clock }, &error)) << error;
+        EXPECT_TRUE(source->waitForClock(std::chrono::seconds(5))) << clock;
+        EXPECT_NEAR(source->currentFrame().pts_seconds, clock, 0.005);
+    }
+}
+
 // The picture of a jump of the clock has to arrive even when frames are asked for
 // faster than a seek takes. A seek asked for again on every call restarts the
 // decode from the keyframe each time, so the display never leaves the frame it had.
@@ -1023,29 +1111,53 @@ TEST_F(NativePayloads, ReleasingThePayloadBufferKeepsAnOpenSourcePlaying) {
     }
 }
 
+/// Overwrites the compressed data of every sample of `bytes`, the contents of `media`, with noise
+/// from the one numbered `first` on.
+template <class Bytes>
+void BreakSamplesFrom(const std::filesystem::path& media, size_t first, Bytes& bytes) {
+    wm::Error error;
+    auto source = wm::OpenFileByteSource(media.string(), &error);
+    ASSERT_NE(source, nullptr) << wm::Describe(error);
+    auto reader = wm::IsoBmffReader::Open(source, &error);
+    ASSERT_NE(reader, nullptr) << wm::Describe(error);
+    ASSERT_GT(reader->samples().size(), 200u);
+    uint32_t state = 7;
+    for (size_t index = first; index < reader->samples().size(); ++index) {
+        const auto& sample = reader->samples()[index];
+        for (uint32_t offset = 0; offset < sample.size; ++offset) {
+            state = state * 1664525u + 1013904223u;
+            bytes[sample.offset + offset] = static_cast<char>(state >> 24);
+        }
+    }
+}
+
+TEST_F(NativePayloads, AStreamThatBrokeIsNotAtTheClockEvenWhereItsLastPictureIs) {
+    const auto media = project_dir / "broken-early.mp4";
+    ASSERT_TRUE(testing_media::WriteLongGopVideo(media, "broken-early-" + std::to_string(::getpid())));
+    auto bytes = ReadWholeFile(media);
+    ASSERT_NO_FATAL_FAILURE(BreakSamplesFrom(media, 1, bytes));
+    std::string error;
+    auto        source = CreateVideoTextureSource(MakeInlinePayloadImage("broken-early.mp4", bytes), &error);
+    ASSERT_NE(source, nullptr) << error;
+    ASSERT_TRUE(source->prime(&error)) << error;
+    ASSERT_TRUE(source->currentFrame().valid());
+
+    // The clock stays at the picture there is until the decoder has given up.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (source->syncPlayback(VideoPlaybackState {}, &error)) {
+        ASSERT_LT(std::chrono::steady_clock::now(), deadline) << "the decoder never gave up";
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_TRUE(source->currentFrame().valid());
+    EXPECT_FALSE(source->waitForClock(std::chrono::milliseconds(0)));
+}
+
 TEST_F(NativePayloads, AStreamThatBreaksPartWayStopsPlayingAndKeepsItsLastPicture) {
     const auto media = project_dir / "broken.mp4";
     ASSERT_TRUE(testing_media::WriteLongGopVideo(media, "broken-" + std::to_string(::getpid())));
     auto bytes = ReadWholeFile(media);
     ASSERT_FALSE(bytes.empty());
-
-    // Overwrite the compressed data of every sample from the tenth on with noise.
-    {
-        wm::Error error;
-        auto source = wm::OpenFileByteSource(media.string(), &error);
-        ASSERT_NE(source, nullptr) << wm::Describe(error);
-        auto reader = wm::IsoBmffReader::Open(source, &error);
-        ASSERT_NE(reader, nullptr) << wm::Describe(error);
-        ASSERT_GT(reader->samples().size(), 200u);
-        uint32_t state = 7;
-        for (size_t index = 10; index < reader->samples().size(); ++index) {
-            const auto& sample = reader->samples()[index];
-            for (uint32_t offset = 0; offset < sample.size; ++offset) {
-                state = state * 1664525u + 1013904223u;
-                bytes[sample.offset + offset] = static_cast<char>(state >> 24);
-            }
-        }
-    }
+    ASSERT_NO_FATAL_FAILURE(BreakSamplesFrom(media, 10, bytes));
     auto        image = MakeInlinePayloadImage("broken.mp4", bytes);
     std::string error;
     auto        source = CreateVideoTextureSource(image, &error);
