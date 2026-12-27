@@ -219,7 +219,8 @@ jobs:
           reuse-renderer-build: "true"
 
       - name: Restore the Release compiler cache
-        if: hashFiles('.github/actions/release-compiler-cache/action.yml') != ''
+        # Optional on Namespace. A missing snapshot or a failed restore falls back to a cold build.
+        if: vars.WALLPAPER_MACHINE_RELEASE_COMPILER_CACHE == 'true' && hashFiles('.github/actions/release-compiler-cache/action.yml') != ''
         id: compiler
         continue-on-error: true
         uses: ./.github/actions/release-compiler-cache
