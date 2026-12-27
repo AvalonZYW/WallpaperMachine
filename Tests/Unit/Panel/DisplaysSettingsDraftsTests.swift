@@ -20,6 +20,15 @@ final class DisplaysSettingsDraftsTests: SettingsBTestCase {
     XCTAssertNil(DisplaysNumberInput.parse("nan", locale: english))
   }
 
+  func testIntegerFieldsRejectWholeNumbersThatWouldOverflowBeforeRangeValidation() {
+    var rule = DisplaysRuleDraft()
+    for text in ["99999999999999999999", "-99999999999999999999"] {
+      XCTAssertNil(DisplaysIntervalDraft.minutes(from: text, locale: english))
+      rule.offsetText = text
+      XCTAssertNil(rule.offset(locale: english))
+    }
+  }
+
   func testDisplaysRefusesForeignSeparatorsInsteadOfChangingTheValue() {
     for region in ["pt_BR", "de_DE", "en_US"] {
       let locale = Locale(identifier: region)
