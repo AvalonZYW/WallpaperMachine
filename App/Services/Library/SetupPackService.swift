@@ -407,23 +407,18 @@ struct SetupPackService: Sendable {
         options: SetupPackImportOptions,
         connectedDisplays: [SetupPackTargetDisplay]
     ) throws -> SetupPackImportPlan {
-        let targetsByID = Dictionary(
-            connectedDisplays.map { ($0.displayID, $0) }, uniquingKeysWith: { first, _ in first }
+        let mapping = PortableDisplayMapping(
+            sources: preview.sourceDisplays, targets: connectedDisplays,
+            suggested: preview.suggestedDisplayMapping, chosen: options.displayMapping
         )
-        let resolveTarget: (String) -> SetupPackTargetDisplay? = { sourceID in
-            if let explicit = options.displayMapping[sourceID] {
-                return explicit.flatMap { targetsByID[$0] }
-            }
-            return preview.suggestedDisplayMapping[sourceID].flatMap { targetsByID[$0] }
-        }
 
         var notes: [String] = []
         let presets = options.includePresets ? preview.document.presets.map(\.preset) : []
         let widgets = options.includeWidgets
-            ? remapImportWidgets(preview.document.widgets, options: options, resolveTarget: resolveTarget, notes: &notes)
+            ? remapImportWidgets(preview.document.widgets, mapping: mapping, notes: &notes)
             : []
         let layouts = options.includeLayouts
-            ? remapImportLayouts(preview.document.layouts, resolveTarget: resolveTarget, notes: &notes)
+            ? remapImportLayouts(preview.document.layouts, mapping: mapping, notes: &notes)
             : []
         let confirmedDownloads = options.queueMissingDownloadsConfirmed
             ? preview.missingWorkshopItems
@@ -440,18 +435,13 @@ struct SetupPackService: Sendable {
 
     private func remapImportWidgets(
         _ rawWidgets: [DesktopWidget],
-        options: SetupPackImportOptions,
-        resolveTarget: (String) -> SetupPackTargetDisplay?,
+        mapping: PortableDisplayMapping,
         notes: inout [String]
     ) -> [DesktopWidget] {
         var widgets: [DesktopWidget] = []
         var skippedWidgets = 0
-        let widgetOptions = PortableWidgetRemapOptions(
-            clearImageAsset: false,
-            explicitMapping: options.displayMapping
-        )
         for raw in rawWidgets {
-            if let remapped = PortableSetupCodec.remapImportedWidget(raw, options: widgetOptions, resolveTarget: resolveTarget) {
+            if let remapped = PortableSetupCodec.remapImportedWidget(raw, mapping: mapping) {
                 widgets.append(remapped)
             } else {
                 skippedWidgets += 1
@@ -467,14 +457,14 @@ struct SetupPackService: Sendable {
 
     private func remapImportLayouts(
         _ rawLayouts: [WallpaperDisplayLayout],
-        resolveTarget: (String) -> SetupPackTargetDisplay?,
+        mapping: PortableDisplayMapping,
         notes: inout [String]
     ) -> [WallpaperDisplayLayout] {
         var layouts: [WallpaperDisplayLayout] = []
         var skippedLayouts = 0
         for raw in rawLayouts {
             let remapped = PortableSetupCodec.remapLayoutAssignments(
-                raw.assignments, resolveTarget: resolveTarget
+                raw.assignments, mapping: mapping
             )
             guard !remapped.isEmpty else {
                 skippedLayouts += 1

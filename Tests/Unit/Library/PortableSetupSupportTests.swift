@@ -162,6 +162,61 @@ final class PortableSetupSupportTests: XCTestCase {
         XCTAssertEqual(plan.layouts.first?.assignments, syncPlan.layouts?.layoutsToSave.first?.assignments)
     }
 
+    func testPrimaryAssignmentWinsAnAutomaticCollisionButAnExplicitChoiceWinsOverPrimary() throws {
+        let root = FileManager.default.temporaryDirectory
+        let pack = SetupPackService(supportRoot: root)
+        let sync = SyncFolderService(supportRoot: root)
+        let sources = [SetupPackDisplayDescriptor(id: "side", name: "Side"),
+                       SetupPackDisplayDescriptor(id: "main", name: "Main", isPrimary: true)]
+        let targets = [SetupPackTargetDisplay(displayID: "local", title: "Mac", isPrimary: true)]
+        let layout = WallpaperDisplayLayout(name: "Office", assignments: [
+            WallpaperDisplayAssignment(displayID: "side", displayTitle: "Side", wallpaperID: "100"),
+            WallpaperDisplayAssignment(displayID: "main", displayTitle: "Main", wallpaperID: "200"),
+        ])
+        let encoder = PortableSetupCodec.makeEncoder()
+        let preview = try pack.preview(
+            data: encoder.encode(SetupPackDocument(displays: sources, layouts: [layout])),
+            fileName: "office.wmpack", installedWallpaperIDs: [], connectedDisplays: targets
+        )
+        let automatic = try pack.prepareImportPlan(preview: preview, options: .init(), connectedDisplays: targets)
+        XCTAssertEqual(automatic.layouts.first?.assignments.map(\.wallpaperID), ["200"])
+        let explicit = try pack.prepareImportPlan(
+            preview: preview, options: .init(displayMapping: ["side": "local"]), connectedDisplays: targets
+        )
+        XCTAssertEqual(explicit.layouts.first?.assignments.map(\.wallpaperID), ["100"])
+
+        let local = SyncFolderLocalState(displays: targets, layouts: automatic.layouts)
+        let pull = try sync.previewPull(
+            data: encoder.encode(SyncFolderSnapshot(displays: sources, layouts: [layout])),
+            folderURL: root, localState: local
+        )
+        XCTAssertEqual(pull.diff(for: .layouts).unchangedCount, 1)
+        let syncPlan = try sync.preparePullPlan(preview: pull, options: .init(conflictStrategy: .replace), localState: local)
+        XCTAssertEqual(syncPlan.layouts?.layoutsToSave.first?.assignments, automatic.layouts.first?.assignments)
+    }
+
+    func testWidgetWithoutAUsableScreenUUIDIsSkippedUnlessItCanUseTheMainDisplay() throws {
+        let root = FileManager.default.temporaryDirectory
+        let pack = SetupPackService(supportRoot: root)
+        let targets = [
+            SetupPackTargetDisplay(displayID: "primary", title: "Mac", isPrimary: true),
+            SetupPackTargetDisplay(displayID: "secondary", title: "External"),
+        ]
+        var widget = DesktopWidget(kind: .time)
+        widget.placement = .display(uuid: "slot", name: "External")
+        let preview = try pack.preview(
+            data: PortableSetupCodec.makeEncoder().encode(SetupPackDocument(widgets: [widget])),
+            fileName: "widget.wmpack", installedWallpaperIDs: [], connectedDisplays: targets
+        )
+        let skipped = try pack.prepareImportPlan(preview: preview, options: .init(), connectedDisplays: targets)
+        XCTAssertTrue(skipped.widgets.isEmpty)
+        XCTAssertFalse(skipped.notes.isEmpty)
+        let redirected = try pack.prepareImportPlan(
+            preview: preview, options: .init(displayMapping: ["slot": "primary"]), connectedDisplays: targets
+        )
+        XCTAssertEqual(redirected.widgets.first?.placement, .main)
+    }
+
     func testReadRegularFileRejectsSymlinksAndOversizedPayloads() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("portable-codec-\(UUID().uuidString)", isDirectory: true)

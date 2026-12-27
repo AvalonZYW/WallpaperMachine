@@ -1,16 +1,11 @@
 import Foundation
 
 extension SyncFolderService {
-    private struct PullTargetResolver {
-        let explicitMapping: [String: String?]
-        let resolveTarget: (String) -> SetupPackTargetDisplay?
-    }
-
     private struct PullPlanInput {
         let preview: SyncFolderPullPreview
         let options: SyncFolderPullOptions
         let localState: SyncFolderLocalState
-        let resolver: PullTargetResolver
+        let mapping: PortableDisplayMapping
     }
 
     private struct DisplayRemappedCategorySpec<Record> {
@@ -30,8 +25,11 @@ extension SyncFolderService {
         localState: SyncFolderLocalState
     ) throws -> SyncFolderPullPlan {
         let snapshot = preview.snapshot
-        let resolver = Self.makePullTargetResolver(preview: preview, options: options, displays: localState.displays)
-        let input = PullPlanInput(preview: preview, options: options, localState: localState, resolver: resolver)
+        let mapping = PortableDisplayMapping(
+            sources: preview.sourceDisplays, targets: localState.displays,
+            suggested: preview.suggestedDisplayMapping, chosen: options.displayMapping
+        )
+        let input = PullPlanInput(preview: preview, options: options, localState: localState, mapping: mapping)
         var notes: [String] = []
         let widgetsAction = Self.planWidgets(input, notes: &notes)
         let layoutsAction = Self.planLayouts(input, notes: &notes)
@@ -48,23 +46,6 @@ extension SyncFolderService {
             videoTrims: Self.planVideoTrims(snapshot, options: options, localState: localState),
             confirmedDownloadWorkshopItems: confirmedDownloads,
             notes: notes
-        )
-    }
-
-    private static func makePullTargetResolver(
-        preview: SyncFolderPullPreview,
-        options: SyncFolderPullOptions,
-        displays: [SetupPackTargetDisplay]
-    ) -> PullTargetResolver {
-        let targetsByID = Dictionary(displays.map { ($0.displayID, $0) }, uniquingKeysWith: { first, _ in first })
-        return PullTargetResolver(
-            explicitMapping: options.displayMapping,
-            resolveTarget: { sourceID in
-                if let explicit = options.displayMapping[sourceID] {
-                    return explicit.flatMap { targetsByID[$0] }
-                }
-                return preview.suggestedDisplayMapping[sourceID].flatMap { targetsByID[$0] }
-            }
         )
     }
 
@@ -225,6 +206,9 @@ extension SyncFolderService {
             notes.append(spec.skippedMessage(skipped))
         }
         if options.conflictStrategy == .replace {
+            // Preserve local records when every incoming mapping was skipped. Replace still
+            // clears an explicitly selected category that was empty in the source snapshot.
+            if skipped > 0 && remapped.isEmpty { return nil }
             return (true, Array(remapped.prefix(spec.replaceLimit)))
         }
         return (false, remapped.filter { !spec.matchesExisting($0, spec.existing) })
@@ -234,16 +218,15 @@ extension SyncFolderService {
         _ input: PullPlanInput,
         notes: inout [String]
     ) -> SyncFolderPullPlan.WidgetsAction? {
-        let widgetOptions = PortableWidgetRemapOptions(
-            clearImageAsset: true,
-            explicitMapping: input.resolver.explicitMapping
-        )
+        let snapshot = input.preview.snapshot
+        // A source containing only non-portable image stickers exports an empty widget list.
+        if snapshot.widgets.isEmpty, (snapshot.sanitization?.omittedImageWidgets ?? 0) > 0 { return nil }
         let spec = DisplayRemappedCategorySpec<DesktopWidget>(
             category: .widgets,
             incoming: input.preview.snapshot.widgets,
             existing: input.localState.widgets,
             replaceLimit: DesktopWidgetStore.limit,
-            remap: { PortableSetupCodec.remapImportedWidget($0, options: widgetOptions, resolveTarget: input.resolver.resolveTarget) },
+            remap: { PortableSetupCodec.remapImportedWidget($0, mapping: input.mapping) },
             matchesExisting: widgetMatchesAny,
             skippedMessage: { String(localized: "Skipped \($0) widget(s) pinned to unmapped displays.") }
         )
@@ -267,7 +250,7 @@ extension SyncFolderService {
             incoming: input.preview.snapshot.layouts,
             existing: input.localState.layouts,
             replaceLimit: WallpaperDisplayLayoutStore.limit,
-            remap: { remapSingleLayout($0, resolver: input.resolver) },
+            remap: { remapSingleLayout($0, mapping: input.mapping) },
             matchesExisting: layoutMatchesAny,
             skippedMessage: { String(localized: "Skipped \($0) display layout(s) with no mapped target displays.") }
         )
@@ -278,9 +261,9 @@ extension SyncFolderService {
 
     private static func remapSingleLayout(
         _ raw: WallpaperDisplayLayout,
-        resolver: PullTargetResolver
+        mapping: PortableDisplayMapping
     ) -> WallpaperDisplayLayout? {
-        let assignments = PortableSetupCodec.remapLayoutAssignments(raw.assignments, resolveTarget: resolver.resolveTarget)
+        let assignments = PortableSetupCodec.remapLayoutAssignments(raw.assignments, mapping: mapping)
         guard !assignments.isEmpty else { return nil }
         return WallpaperDisplayLayout(id: raw.id, name: raw.name, assignments: assignments, autoApplyOnConnect: false)
     }

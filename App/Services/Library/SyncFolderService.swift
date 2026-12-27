@@ -271,7 +271,7 @@ struct SyncFolderService: Sendable {
         let diffs = Self.computeDiffs(
             snapshot: snapshot,
             localState: localState,
-            suggestedDisplayMapping: suggested
+            mapping: PortableDisplayMapping(sources: sourceDisplays, targets: localState.displays, suggested: suggested)
         )
 
         var notes = validated.importWarnings

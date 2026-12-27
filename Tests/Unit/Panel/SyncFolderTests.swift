@@ -145,6 +145,44 @@ final class SyncFolderTests: PanelTestCase {
     }
   }
 
+  func testReplaceProtectsLocalWidgetsAndLayoutsWhenAllDisplayMappingsAreSkippedOrUnavailable() async throws {
+    try await withRecordingPanel { panel, _ in
+      let controller = panel.controller
+      let service = SyncFolderService(supportRoot: panel.root)
+      let localWidget = try controller.desktopWidgets.add(.time)
+      let assignment = WallpaperDisplayAssignment(displayID: "primary", displayTitle: "Main", wallpaperID: "100")
+      let localLayout = try controller.displayLayouts.save(
+        name: "Keep me", assignments: [assignment], autoApplyOnConnect: true)
+      var widget = DesktopWidget(kind: .date)
+      widget.placement = .display(uuid: "primary", name: "Main")
+      let layout = WallpaperDisplayLayout(name: "Incoming", assignments: [assignment])
+      let incoming = SyncFolderSnapshot(widgets: [widget], layouts: [layout])
+      let preview = try service.previewPull(
+        data: PortableSetupCodec.makeEncoder().encode(incoming), folderURL: panel.root,
+        localState: controller.makeSyncFolderLocalState())
+      let mappings: [[String: String?]] = [["primary": nil], ["primary": "disconnected"]]
+      for mapping in mappings {
+        let report = try await controller.applySyncFolderPull(
+          preview, options: .init(
+            selectedCategories: [.layouts, .widgets], conflictStrategy: .replace, displayMapping: mapping),
+          service: service)
+        XCTAssertEqual(report.layoutsAppliedCount, 0)
+        XCTAssertEqual(report.widgetsAppliedCount, 0)
+        XCTAssertEqual(report.notes.count, 2)
+        XCTAssertEqual(controller.displayLayouts.layouts, [localLayout])
+        XCTAssertEqual(controller.desktopWidgets.widgets, [localWidget])
+      }
+
+      let empty = try service.previewPull(
+        data: PortableSetupCodec.makeEncoder().encode(SyncFolderSnapshot()), folderURL: panel.root,
+        localState: controller.makeSyncFolderLocalState())
+      try await controller.applySyncFolderPull(
+        empty, options: .init(selectedCategories: [.layouts, .widgets], conflictStrategy: .replace), service: service)
+      XCTAssertTrue(controller.displayLayouts.layouts.isEmpty)
+      XCTAssertTrue(controller.desktopWidgets.widgets.isEmpty)
+    }
+  }
+
   // MARK: - Explicit Opt-In Download Confirmation Gate
 
   func testPullRequiresExplicitConfirmationBeforeQueueingMissingWorkshopDownloads() async throws {

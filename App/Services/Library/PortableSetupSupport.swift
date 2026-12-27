@@ -231,9 +231,33 @@ struct PortableJSONTreeLimits {
     let oversizedError: () -> Error
 }
 
-struct PortableWidgetRemapOptions {
-    let clearImageAsset: Bool
-    let explicitMapping: [String: String?]
+/// An explicit picker choice takes precedence over an automatic suggestion. A stored nil
+/// means Skip, while an absent key keeps the suggested destination.
+struct PortableDisplayMapping {
+    private let primarySource: String?
+    private let targets: [String: SetupPackTargetDisplay]
+    private let suggested: [String: String]
+    private let chosen: [String: String?]
+
+    init(
+        sources: [SetupPackDisplayDescriptor], targets: [SetupPackTargetDisplay],
+        suggested: [String: String], chosen: [String: String?] = [:]
+    ) {
+        primarySource = sources.first(where: \.isPrimary)?.id
+        self.targets = Dictionary(targets.map { ($0.displayID, $0) }, uniquingKeysWith: { first, _ in first })
+        self.suggested = suggested
+        self.chosen = chosen
+    }
+
+    func target(for source: String) -> SetupPackTargetDisplay? {
+        let id = chosen[source] ?? suggested[source]
+        return id.flatMap { targets[$0] }
+    }
+
+    func priority(for source: String) -> Int {
+        if chosen[source] != nil { return 2 }
+        return source == primarySource ? 1 : 0
+    }
 }
 
 struct PortableDisplayReferenceQuery {
@@ -428,53 +452,44 @@ enum PortableSetupCodec {
         return true
     }
 
-    /// Remaps an incoming portable widget onto local displays; returns `nil` when `options.explicitMapping`
-    /// explicitly maps the widget's source display to `nil` (Skip).
-    static func remapImportedWidget(
-        _ raw: DesktopWidget,
-        options: PortableWidgetRemapOptions,
-        resolveTarget: (String) -> SetupPackTargetDisplay?
-    ) -> DesktopWidget? {
+    /// Widgets match the screen UUID. A renderer display selector can leave the imported
+    /// widget invisible, so skip any destination without a usable placement.
+    static func remapImportedWidget(_ raw: DesktopWidget, mapping: PortableDisplayMapping) -> DesktopWidget? {
         var widget = raw.clamped()
-        if options.clearImageAsset { widget.imageAsset = nil }
+        widget.imageAsset = nil
         if case .spaces = widget.scope { widget.scope = .everywhere }
         guard case .display(let sourceID, _) = widget.placement else { return widget }
-        if let target = resolveTarget(sourceID) {
-            widget.placement = localWidgetPlacement(for: target)
-            return widget
-        }
-        if let explicit = options.explicitMapping[sourceID], explicit == nil {
+        guard let target = mapping.target(for: sourceID) else { return nil }
+        if let uuid = target.displayUUID, !uuid.isEmpty {
+            widget.placement = .display(uuid: uuid, name: target.title)
+        } else if target.isPrimary {
+            widget.placement = .main
+        } else {
             return nil
         }
-        widget.placement = .main
         return widget
     }
 
-    static func localWidgetPlacement(for target: SetupPackTargetDisplay) -> DesktopWidget.Placement {
-        if let uuid = target.displayUUID, !uuid.isEmpty {
-            return .display(uuid: uuid, name: target.title)
-        }
-        if target.isPrimary { return .main }
-        return .display(uuid: target.displayID, name: target.title)
-    }
-
     static func remapLayoutAssignments(
-        _ assignments: [WallpaperDisplayAssignment],
-        resolveTarget: (String) -> SetupPackTargetDisplay?
+        _ assignments: [WallpaperDisplayAssignment], mapping: PortableDisplayMapping
     ) -> [WallpaperDisplayAssignment] {
         var remapped: [WallpaperDisplayAssignment] = []
-        var seenTargets = Set<String>()
+        var owners: [String: (index: Int, priority: Int)] = [:]
         for assignment in assignments {
-            guard let target = resolveTarget(assignment.displayID),
-                  seenTargets.insert(target.displayID).inserted
-            else { continue }
-            remapped.append(
-                WallpaperDisplayAssignment(
-                    displayID: target.displayID,
-                    displayTitle: target.title,
-                    wallpaperID: assignment.wallpaperID
-                )
+            guard let target = mapping.target(for: assignment.displayID) else { continue }
+            let priority = mapping.priority(for: assignment.displayID)
+            let previous = owners[target.displayID]
+            if let previous, previous.priority >= priority { continue }
+            let replacement = WallpaperDisplayAssignment(
+                displayID: target.displayID, displayTitle: target.title, wallpaperID: assignment.wallpaperID
             )
+            let index = previous?.index ?? remapped.endIndex
+            owners[target.displayID] = (index, priority)
+            if previous == nil {
+                remapped.append(replacement)
+            } else {
+                remapped[index] = replacement
+            }
         }
         return remapped
     }

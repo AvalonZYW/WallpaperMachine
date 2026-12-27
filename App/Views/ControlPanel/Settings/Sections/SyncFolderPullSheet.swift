@@ -17,7 +17,7 @@ struct SyncFolderPullSheet: View {
 
   @State private var selectedCategories: Set<SyncFolderCategory>
   @State private var conflictStrategy: SyncFolderConflictStrategy = .merge
-  @State private var displayMapping: [String: String?]
+  @State private var displayMapping: [String: String?] = [:]
   /// Strictly off by default so missing Workshop items are never downloaded silently.
   @State private var queueMissingDownloads = false
   @State private var isApplying = false
@@ -34,14 +34,8 @@ struct SyncFolderPullSheet: View {
     let populated = Set(
       SyncFolderCategory.allCases.filter { preview.diff(for: $0).incomingCount > 0 }
     )
-    _selectedCategories = State(
-      initialValue: populated.isEmpty ? Set(SyncFolderCategory.allCases) : populated
-    )
-    var initialMap: [String: String?] = [:]
-    for source in preview.sourceDisplays {
-      initialMap[source.id] = preview.suggestedDisplayMapping[source.id]
-    }
-    _displayMapping = State(initialValue: initialMap)
+    // Empty categories may clear local entries under Replace. Require an explicit selection.
+    _selectedCategories = State(initialValue: populated)
   }
 
   var body: some View {
@@ -247,7 +241,9 @@ struct SyncFolderPullSheet: View {
             Picker(
               L("Target display for \(source.name)"),
               selection: Binding<String>(
-                get: { displayMapping[source.id].flatMap { $0 } ?? Self.skipSentinel },
+                get: {
+                  (displayMapping[source.id] ?? preview.suggestedDisplayMapping[source.id]) ?? Self.skipSentinel
+                },
                 set: { value in
                   displayMapping.updateValue(
                     value == Self.skipSentinel ? nil : value,

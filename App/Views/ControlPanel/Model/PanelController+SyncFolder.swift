@@ -185,8 +185,8 @@ extension PanelController {
   ///
   /// Guarantees:
   /// - Unselected categories are never touched.
-  /// - Imported Display Layouts ALWAYS save with `autoApplyOnConnect: false` so an existing local
-  ///   auto-apply layout is never disarmed or replaced silently.
+  /// - Imported layouts have auto-apply off. If no incoming display mapping survives, Replace
+  ///   leaves the corresponding local layouts or widgets intact.
   /// - Missing Workshop wallpapers are NEVER downloaded unless `options.queueMissingDownloadsConfirmed`
   ///   is true AND explicitly confirmed by the user.
   @discardableResult
@@ -360,23 +360,20 @@ extension PanelController {
       // 7. Portable Display Layouts (ALWAYS saved with autoApplyOnConnect: false!)
       var layoutsAppliedCount = 0
       if let layoutsPlan = plan.layouts {
-        if layoutsPlan.replaceAll {
-          for existing in displayLayouts.layouts {
-            try displayLayouts.delete(existing.id)
-          }
-        }
         var skippedDueToLimit = 0
-        for layout in layoutsPlan.layoutsToSave {
-          if displayLayouts.layouts.count >= WallpaperDisplayLayoutStore.limit {
-            skippedDueToLimit += 1
-            continue
+        if layoutsPlan.replaceAll {
+          try displayLayouts.replaceFromSync(layoutsPlan.layoutsToSave)
+          layoutsAppliedCount = layoutsPlan.layoutsToSave.count
+        } else {
+          for layout in layoutsPlan.layoutsToSave {
+            if displayLayouts.layouts.count >= WallpaperDisplayLayoutStore.limit {
+              skippedDueToLimit += 1
+              continue
+            }
+            _ = try displayLayouts.save(
+              name: layout.name, assignments: layout.assignments, autoApplyOnConnect: false)
+            layoutsAppliedCount += 1
           }
-          _ = try displayLayouts.save(
-            name: layout.name,
-            assignments: layout.assignments,
-            autoApplyOnConnect: false
-          )
-          layoutsAppliedCount += 1
         }
         if skippedDueToLimit > 0 {
           notes.append(

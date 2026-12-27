@@ -37,7 +37,7 @@ extension SyncFolderService {
     static func computeDiffs(
         snapshot: SyncFolderSnapshot,
         localState: SyncFolderLocalState,
-        suggestedDisplayMapping: [String: String]
+        mapping: PortableDisplayMapping
     ) -> [SyncFolderCategoryDiff] {
         [
             diffFavorites(snapshot: snapshot, localState: localState),
@@ -45,8 +45,8 @@ extension SyncFolderService {
             diffMetadata(snapshot: snapshot, localState: localState),
             diffPlaylists(snapshot: snapshot, localState: localState),
             diffPresets(snapshot: snapshot, localState: localState),
-            diffWidgets(snapshot: snapshot, localState: localState, suggestedDisplayMapping: suggestedDisplayMapping),
-            diffLayouts(snapshot: snapshot, localState: localState, suggestedDisplayMapping: suggestedDisplayMapping),
+            diffWidgets(snapshot: snapshot, localState: localState, mapping: mapping),
+            diffLayouts(snapshot: snapshot, localState: localState, mapping: mapping),
             diffVideoTrims(snapshot: snapshot, localState: localState),
         ]
     }
@@ -242,11 +242,10 @@ extension SyncFolderService {
     private static func diffWidgets(
         snapshot: SyncFolderSnapshot,
         localState: SyncFolderLocalState,
-        suggestedDisplayMapping: [String: String]
+        mapping: PortableDisplayMapping
     ) -> SyncFolderCategoryDiff {
-        let targetsByID = Dictionary(localState.displays.map { ($0.displayID, $0) }, uniquingKeysWith: { first, _ in first })
         let remapped = snapshot.widgets.map {
-            previewWidgetForDiff($0, mapping: suggestedDisplayMapping, targetsByID: targetsByID)
+            PortableSetupCodec.remapImportedWidget($0, mapping: mapping) ?? $0
         }
         return diffIdentifiableRecords(
             IdentifiableDiffSpec(
@@ -256,21 +255,6 @@ extension SyncFolderService {
                 classify: classifyWidgetDiff
             )
         )
-    }
-
-    private static func previewWidgetForDiff(
-        _ raw: DesktopWidget,
-        mapping: [String: String],
-        targetsByID: [String: SetupPackTargetDisplay]
-    ) -> DesktopWidget {
-        var incoming = raw
-        guard case .display(let sourceID, _) = incoming.placement else { return incoming }
-        if let mappedID = mapping[sourceID], let target = targetsByID[mappedID] {
-            incoming.placement = PortableSetupCodec.localWidgetPlacement(for: target)
-        } else {
-            incoming.placement = .main
-        }
-        return incoming
     }
 
     private static func classifyWidgetDiff(
@@ -292,7 +276,7 @@ extension SyncFolderService {
     private static func diffLayouts(
         snapshot: SyncFolderSnapshot,
         localState: SyncFolderLocalState,
-        suggestedDisplayMapping: [String: String]
+        mapping: PortableDisplayMapping
     ) -> SyncFolderCategoryDiff {
         diffIdentifiableRecords(
             IdentifiableDiffSpec(
@@ -300,7 +284,7 @@ extension SyncFolderService {
                 incoming: snapshot.layouts,
                 local: localState.layouts,
                 classify: { incoming, existing, counts in
-                    classifyLayoutDiff(incoming, existing: existing, mapping: suggestedDisplayMapping, counts: &counts)
+                    classifyLayoutDiff(incoming, existing: existing, mapping: mapping, counts: &counts)
                 }
             )
         )
@@ -309,7 +293,7 @@ extension SyncFolderService {
     private static func classifyLayoutDiff(
         _ incoming: WallpaperDisplayLayout,
         existing: [WallpaperDisplayLayout],
-        mapping: [String: String],
+        mapping: PortableDisplayMapping,
         counts: inout DiffAccumulator
     ) {
         guard let local = matchLayoutForDiff(incoming, in: existing) else {
@@ -335,15 +319,12 @@ extension SyncFolderService {
     private static func layoutPairsMatch(
         incoming: WallpaperDisplayLayout,
         local: WallpaperDisplayLayout,
-        mapping: [String: String]
+        mapping: PortableDisplayMapping
     ) -> Bool {
-        let remappedPairs = Set(
-            incoming.assignments.map { assignment in
-                "\(mapping[assignment.displayID] ?? assignment.displayID)=\(assignment.wallpaperID)"
-            }
-        )
-        let localPairs = Set(local.assignments.map { "\($0.displayID)=\($0.wallpaperID)" })
-        return remappedPairs == localPairs
+        let remapped = PortableSetupCodec.remapLayoutAssignments(incoming.assignments, mapping: mapping)
+        guard remapped.count == local.assignments.count else { return false }
+        let byDisplay = Dictionary(uniqueKeysWithValues: remapped.map { ($0.displayID, $0.wallpaperID) })
+        return local.assignments.allSatisfy { byDisplay[$0.displayID] == $0.wallpaperID }
     }
 
     private static func diffVideoTrims(

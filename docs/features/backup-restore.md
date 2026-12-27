@@ -105,7 +105,10 @@ with another Mac.
 - **Interactive preview and in-place apply:** the import sheet lists which Workshop wallpapers
   are already installed versus missing, suggests a best-fit mapping from exported displays to
   currently connected displays (with an interactive picker to remap or skip each display), and
-  lets you choose which presets, display layouts and widgets to import. Chosen components apply
+  lets you choose which presets, display layouts and widgets to import. If two source displays
+  map to one destination, your explicit choice takes priority, followed by the source primary
+  display. A widget pinned to a disconnected display or a secondary display without a stable
+  screen identifier is skipped with a note. Chosen components apply
   immediately without restarting the app and without clobbering unrelated settings. Missing
   Workshop wallpapers are **never** downloaded silently: queueing downloads is opt-in and requires
   an explicit confirmation step before anything is added to the Steam download queue.
@@ -146,8 +149,10 @@ drive), without background directory watchers, real-time merge races or CloudKit
   **Merge** (default: union sets, keep this Mac’s value on same-item conflicts, append non-duplicate
   items) or **Replace** (replace only the checked categories, leaving unchecked categories untouched).
   Display layouts and display-pinned widgets offer interactive display remapping with an explicit
-  **Skip** option, imported layouts always save with `autoApplyOnConnect` turned off so local
-  auto-apply layouts are never clobbered, missing Workshop downloads require explicit user opt-in
-  confirmation, and changes apply immediately in place with no restart.
+  **Skip** option. The same display priorities as setup packs apply. If every incoming layout
+  or widget is skipped or loses its destination, **Replace** keeps that local category intact.
+  A genuinely empty category still clears local entries when explicitly selected for replacement.
+  Imported layouts always save with `autoApplyOnConnect` turned off. Missing Workshop downloads
+  require explicit user opt-in confirmation, and changes apply immediately without a restart.
 
 
