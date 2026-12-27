@@ -283,11 +283,10 @@ extension PanelController {
       var presetsAppliedCount = 0
       if let presetsPlan = plan.presets {
         if presetsPlan.replaceAll {
-          for existing in presets.items {
-            try await presets.delete(id: existing.id)
-          }
-        }
-        if !presetsPlan.presetsToImport.isEmpty {
+          let activePaths = store.wallpaperOptionsSnapshot.map(WallpaperPresetStore.resourcePaths) ?? []
+          presetsAppliedCount = try await presets.replacePortablePresets(
+            presetsPlan.presetsToImport, preservingPaths: activePaths)
+        } else if !presetsPlan.presetsToImport.isEmpty {
           let remaining = max(0, WallpaperPresetStore.maximumPresets - presets.items.count)
           let batch = Array(presetsPlan.presetsToImport.prefix(remaining))
           if batch.count < presetsPlan.presetsToImport.count {

@@ -157,6 +157,8 @@ drive), without background directory watchers, real-time merge races or CloudKit
   **Skip** option. The same display priorities as setup packs apply. If every incoming layout
   or widget is skipped or loses its destination, **Replace** keeps that local category intact.
   A genuinely empty category still clears local entries when explicitly selected for replacement.
+  Preset replacement validates the entire incoming list before writing it once. Cleanup runs
+  afterward and keeps files in use or whose references could not be checked.
   The preview warns when replacing layouts would remove local auto-apply layouts. Choose
   **Merge** to keep them. Imported layouts have `autoApplyOnConnect` turned off. Missing Workshop downloads
   require explicit user opt-in confirmation, and changes apply immediately without a restart.
