@@ -974,7 +974,7 @@ final class WorkshopStore {
         // Back returns to what was asked for last: a search still on its way replaces the tiles on
         // show, so Back reads that search and not the list it was replacing.
         let asked = cache.query ?? committedQuery ?? draftQuery
-        let isKept = asked == committedQuery && cache.steamPages[page] != nil
+        let isKept = asked == committedQuery && cache.page(page) != nil
         let kept = isKept ? (page: page, cache: cache) : nil
         history.append(
           BrowsingState(query: asked, kept: kept, selectedItem: selectedItem, scrollOffset: scrollOffset))
@@ -1209,7 +1209,9 @@ final class WorkshopStore {
   }
 
   /// Pages of the same collection share the ordered IDs, including while Steam is answering.
-  private func collectionIDs(_ id: String) async throws -> [String] {
+  private func collectionIDs(_ id: String, pending: Task<[String], Error>?) async throws -> [String] {
+    // Prefer the request in flight when the page was asked for, even if it has since finished.
+    if let pending { return try await pending.value }
     try Task.checkCancellation()
     if let ids = cache.collectionIDs { return ids }
     if let collectionFetch { return try await collectionFetch.value }
@@ -1235,8 +1237,7 @@ final class WorkshopStore {
     // Replaced while a saved sign-in or a renewal was awaited: Steam is not asked at all.
     try Task.checkCancellation()
     let members: @Sendable (String) async throws -> [String] = { id in
-      if let pendingMembership { return try await pendingMembership.value }
-      return try await self.collectionIDs(id)
+      try await self.collectionIDs(id, pending: pendingMembership)
     }
     do {
       let page = try await service.page(for: query, page: number, account: account, collectionIDs: members)
@@ -1385,16 +1386,18 @@ final class WorkshopStore {
     return task
   }
 
+  /// Called only after a fresh page arrives. Back can show a cached first page
+  /// that predates a follow check, so it must leave newer alerts alone.
+  private func acknowledgeFollowUpdates(for request: WorkshopRequest) {
+    guard request.page == 1, request.query.source.id != nil, !request.query.searchesAuthor,
+      let additions = follows.markRead(request.query.source)
+    else { return }
+    cache.followAdditions.formUnion(additions)
+  }
+
   /// Steam's own `total_pages` is already clamped to 1,000; clamping again keeps the panel's
   /// page count within that limit whatever a page says, so no page beyond it is ever offered.
-  private func publish(_ result: WorkshopPage, for request: WorkshopRequest, cacheID: UUID, fresh: Bool = false) {
-    // A cached first page reached via Back can predate a follow check. Only a fresh,
-    // successfully loaded source can acknowledge it, never a search or a failed load.
-    if fresh, request.page == 1, request.query.source.id != nil, !request.query.searchesAuthor,
-      let additions = follows.markRead(request.query.source)
-    {
-      cache.followAdditions.formUnion(additions)
-    }
+  private func publish(_ result: WorkshopPage, for request: WorkshopRequest, cacheID: UUID) {
     if !newFollowedItemIDs.isEmpty || !cache.followAdditions.isEmpty {
       newFollowedItemIDs = cache.followAdditions
     }
@@ -1428,11 +1431,8 @@ final class WorkshopStore {
     // The cache this request is made for, taken now: a search that replaces it before the task
     // below runs makes the request stale, and nothing of it reaches Steam or the new cache.
     let cacheID = cacheID
-    // Serve Following synchronously from the local store. Even a pending Steam sign-in
-    // or a stalled request on the previous list must not hold up this tab.
-    if request.query.source == .following { cache.steamPages[1] = .following }
-    // Paging back to a page already read shows it at once, never as loading.
-    if let cached = cache.steamPages[request.page] {
+    // Following and pages already read appear at once, never as loading.
+    if let cached = cache.page(request.page) {
       isLoading = false
       publish(cached, for: request, cacheID: cacheID)
       return
@@ -1442,23 +1442,29 @@ final class WorkshopStore {
     searchTask = Task { [weak self] in
       guard let self else { return }
       defer { if self.generation == token { self.isLoading = false } }
-      do {
-        let result = try await fetch.value
-        guard self.generation == token, !Task.isCancelled else { return }
-        self.publish(result, for: request, cacheID: cacheID, fresh: true)
-      } catch {
-        guard self.generation == token, !Task.isCancelled, !(error is CancellationError) else { return }
-        AppLog.warn("Workshop \(request.query.source.key) page \(request.page) failed: \(error.localizedDescription)")
-        if error is SteamSignInRequired {
-          // The session ended: drop it and the stale tiles, so the panel offers signing in again.
-          self.forgetSteamWebSession()
-          self.clearResults()
-        } else if self.committedQuery?.source != request.query.source {
-          self.clearResults()
-        }
-        self.errorMessage = error.localizedDescription
-        self.failedRequest = request
+      let result = await fetch.result
+      guard self.generation == token, !Task.isCancelled else { return }
+      self.finish(result, for: request, cacheID: cacheID)
+    }
+  }
+
+  private func finish(_ result: Result<WorkshopPage, Error>, for request: WorkshopRequest, cacheID: UUID) {
+    switch result {
+    case .success(let page):
+      acknowledgeFollowUpdates(for: request)
+      publish(page, for: request, cacheID: cacheID)
+    case .failure(let error):
+      guard !(error is CancellationError) else { return }
+      AppLog.warn("Workshop \(request.query.source.key) page \(request.page) failed: \(error.localizedDescription)")
+      if error is SteamSignInRequired {
+        // The session ended: drop it and the stale tiles, so the panel offers signing in again.
+        forgetSteamWebSession()
+        clearResults()
+      } else if committedQuery?.source != request.query.source {
+        clearResults()
       }
+      errorMessage = error.localizedDescription
+      failedRequest = request
     }
   }
 
@@ -1525,6 +1531,12 @@ private struct PageCache {
   /// Match count and first visible Steam page, which can be later than the start of the scan.
   var filledPages: [Int: (count: Int, firstSteamPage: Int)] = [:]
   var authorTotals: (count: Int, pages: Int, partial: Bool)?
+
+  /// The locally starred sources are always available, including while Steam is offline.
+  func page(_ number: Int) -> WorkshopPage? {
+    if query?.source == .following, number == 1 { return .following }
+    return steamPages[number]
+  }
 
   func profilePages(for next: WorkshopQuery) -> [Int: WorkshopPage] {
     guard next.source.isAuthor, let query, next.source == query.source, next.text != query.text,
