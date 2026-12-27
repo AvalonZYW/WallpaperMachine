@@ -374,6 +374,7 @@
 		44CE2197C1B738F72E7C57F2 /* LockScreenWallpaperService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01A5E3053335C56D641946A1 /* LockScreenWallpaperService.swift */; };
 		44FA3ADB16C1E11A641C0245 /* SteamCMConnectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3548A70FF79E8A608D4BE0F4 /* SteamCMConnectionTests.swift */; };
 		456FE58BC729F2AC95F14964 /* WallpaperStillBakerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4233E783A9E16B79AF5210D2 /* WallpaperStillBakerTests.swift */; };
+		45879B2E4F357B566763CC23 /* WorkshopFollowingList.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5BA1AF35C1FC2A284754A61 /* WorkshopFollowingList.swift */; };
 		45BF0F69C8C2B65B5AF03966 /* AppKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 2F775C752A213C7E4FDC0F6E /* AppKit.framework */; };
 		4606EA26566AC3AC37F059F4 /* QuickSettingsTileTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 628948F097360CFC94AA5978 /* QuickSettingsTileTests.swift */; };
 		4684DAD2F2F7EE4F92BFD4E0 /* PanelWorkshopUpdateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04E2108FF3F000B7E2202783 /* PanelWorkshopUpdateTests.swift */; };
@@ -2519,6 +2520,7 @@
 		C54B9D55E517E135A9947BDC /* WebWallpaperAudioGain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebWallpaperAudioGain.swift; sourceTree = "<group>"; };
 		C58622B2F13FAACF24E98D19 /* WallpaperImportStagingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WallpaperImportStagingTests.swift; sourceTree = "<group>"; };
 		C58AECA841E79F5D889DA715 /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = AppIcon.icon; sourceTree = "<group>"; };
+		C5BA1AF35C1FC2A284754A61 /* WorkshopFollowingList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkshopFollowingList.swift; sourceTree = "<group>"; };
 		C5C6658A86CB853C5DE8C630 /* AppThemeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppThemeTests.swift; sourceTree = "<group>"; };
 		C5FFE72293F57733F78E3797 /* InstalledBrowserModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstalledBrowserModel.swift; sourceTree = "<group>"; };
 		C60222D1140E9AC7B40613FD /* NativeWallpaperSourceControl.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeWallpaperSourceControl.swift; sourceTree = "<group>"; };
@@ -4889,6 +4891,7 @@
 				42112C9EFDF605E489B61679 /* WorkshopBrowseState.swift */,
 				92E7BEC996A321C531A9503E /* WorkshopFilterCatalog.swift */,
 				75723D7EC3645A8F29253987 /* WorkshopFilters.swift */,
+				C5BA1AF35C1FC2A284754A61 /* WorkshopFollowingList.swift */,
 				C82F965E8454CAC6C590E8B5 /* WorkshopFooter.swift */,
 				A0AB6BB927AB5055E0448732 /* WorkshopHeader.swift */,
 				5C4D0A2CD8639A77ACCDF4F3 /* WorkshopInspector.swift */,
@@ -6526,6 +6529,7 @@
 				4981D67002E0CAFE0985EF9D /* WorkshopDownloader.swift in Sources */,
 				6B735C7F117034B5AD2E2AE4 /* WorkshopFilterCatalog.swift in Sources */,
 				A893D8BBA4DEBB807F964B08 /* WorkshopFilters.swift in Sources */,
+				45879B2E4F357B566763CC23 /* WorkshopFollowingList.swift in Sources */,
 				1293CC808060E44DD32B811B /* WorkshopFollows.swift in Sources */,
 				4A75CAA365300F6FBBF078B0 /* WorkshopFooter.swift in Sources */,
 				8955C16474BC7CFD32578865 /* WorkshopHeader.swift in Sources */,

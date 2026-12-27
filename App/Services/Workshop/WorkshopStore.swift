@@ -178,6 +178,8 @@ final class WorkshopStore {
   /// Which installed Workshop wallpapers have updates; an update downloads like any item.
   let updates: WorkshopUpdateStore
   let follows: WorkshopFollows
+  /// Newly added items on the source being browsed, including later pages.
+  private(set) var newFollowedItemIDs = Set<String>()
   @ObservationIgnored let service: WorkshopService
   @ObservationIgnored let defaults: UserDefaults
   nonisolated static let concurrentDownloadsKey = "WallpaperMachine.concurrentDownloads"
@@ -918,6 +920,8 @@ final class WorkshopStore {
       return WorkshopItem.pageURL(id: id)
     case .creator(let id, _):
       return WorkshopService.profileURL(steamID: id, list: .items, page: steamPage)
+    case .following:
+      return URL(string: "https://steamcommunity.com/app/\(WorkshopApp.id)/workshop/")!
     case .subscriptions, .favorites:
       let list: WorkshopProfileList =
         query.source == .favorites ? .favorites(query.favoritesOrder) : .subscriptions
@@ -930,7 +934,10 @@ final class WorkshopStore {
     persistBrowseFilters()
     let query = draftQuery
     let pages = cache.profilePages(for: query)
+    // A filter may have hidden the new items. Keep their marks when it is changed.
+    let additions = cache.query?.source == query.source ? cache.followAdditions : []
     resetCache(for: query)
+    cache.followAdditions = additions
     if query.searchesAuthor { cache.screenedPages = pages } else { cache.steamPages = pages }
     load(WorkshopRequest(query: query, page: 1))
   }
@@ -973,7 +980,7 @@ final class WorkshopStore {
           BrowsingState(query: asked, kept: kept, selectedItem: selectedItem, scrollOffset: scrollOffset))
         if history.count > Self.maxHistory { history.removeFirst() }
       }
-    case .browse, .collections, .subscriptions, .favorites:
+    case .browse, .collections, .subscriptions, .favorites, .following:
       history = []
     }
     source = next
@@ -1016,6 +1023,7 @@ final class WorkshopStore {
   /// cannot be read; the panel then offers what the list needs, such as signing in.
   func clearResults() {
     items = []
+    newFollowedItemIDs = []
     page = 1
     totalCount = 0
     hasPartialResults = false
@@ -1379,8 +1387,17 @@ final class WorkshopStore {
 
   /// Steam's own `total_pages` is already clamped to 1,000; clamping again keeps the panel's
   /// page count within that limit whatever a page says, so no page beyond it is ever offered.
-  private func publish(_ result: WorkshopPage, for request: WorkshopRequest, cacheID: UUID) {
-    if request.page == 1, !request.query.searchesAuthor { follows.markRead(request.query.source) }
+  private func publish(_ result: WorkshopPage, for request: WorkshopRequest, cacheID: UUID, fresh: Bool = false) {
+    // A cached first page reached via Back can predate a follow check. Only a fresh,
+    // successfully loaded source can acknowledge it, never a search or a failed load.
+    if fresh, request.page == 1, request.query.source.id != nil, !request.query.searchesAuthor,
+      let additions = follows.markRead(request.query.source)
+    {
+      cache.followAdditions.formUnion(additions)
+    }
+    if !newFollowedItemIDs.isEmpty || !cache.followAdditions.isEmpty {
+      newFollowedItemIDs = cache.followAdditions
+    }
     var seen = Set<String>()
     items = result.items.filter { seen.insert($0.id).inserted }
     totalCount = cache.authorTotals?.count ?? result.totalCount
@@ -1411,6 +1428,9 @@ final class WorkshopStore {
     // The cache this request is made for, taken now: a search that replaces it before the task
     // below runs makes the request stale, and nothing of it reaches Steam or the new cache.
     let cacheID = cacheID
+    // Serve Following synchronously from the local store. Even a pending Steam sign-in
+    // or a stalled request on the previous list must not hold up this tab.
+    if request.query.source == .following { cache.steamPages[1] = .following }
     // Paging back to a page already read shows it at once, never as loading.
     if let cached = cache.steamPages[request.page] {
       isLoading = false
@@ -1425,7 +1445,7 @@ final class WorkshopStore {
       do {
         let result = try await fetch.value
         guard self.generation == token, !Task.isCancelled else { return }
-        self.publish(result, for: request, cacheID: cacheID)
+        self.publish(result, for: request, cacheID: cacheID, fresh: true)
       } catch {
         guard self.generation == token, !Task.isCancelled, !(error is CancellationError) else { return }
         AppLog.warn("Workshop \(request.query.source.key) page \(request.page) failed: \(error.localizedDescription)")
@@ -1495,6 +1515,7 @@ private struct PageCache {
   /// The query the pages were read for; nil before the first search.
   var query: WorkshopQuery?
   var collectionIDs: [String]?
+  var followAdditions = Set<String>()
   /// Panel pages, keyed by page number.
   var steamPages: [Int: WorkshopPage] = [:]
   /// For panel pages filled from several Steam pages: the screened Steam pages, keyed by
@@ -1515,6 +1536,7 @@ private struct PageCache {
   /// Lets go of the pages read, keeping the query and where each panel page starts.
   mutating func dropPages() {
     collectionIDs = nil
+    followAdditions = []
     steamPages = [:]
     screenedPages = [:]
   }
