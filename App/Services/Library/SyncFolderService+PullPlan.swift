@@ -31,15 +31,18 @@ extension SyncFolderService {
         )
         let input = PullPlanInput(preview: preview, options: options, localState: localState, mapping: mapping)
         var notes: [String] = []
+        let collectionIDs = Self.collectionIDs(for: input)
+        let playlists = Self.planPlaylists(input, collectionIDs: collectionIDs, notes: &notes)
+        let collections = Self.planCollections(input, collectionIDs: collectionIDs, playlists: playlists, notes: &notes)
         let widgetsAction = Self.planWidgets(input, notes: &notes)
         let layoutsAction = Self.planLayouts(input, notes: &notes)
         let confirmedDownloads = options.queueMissingDownloadsConfirmed ? preview.missingWorkshopItems : []
 
         return SyncFolderPullPlan(
             favorites: Self.planFavorites(snapshot, options: options, localState: localState),
-            collections: Self.planCollections(snapshot, options: options, localState: localState),
+            collections: collections,
             metadata: Self.planMetadata(snapshot, options: options, localState: localState),
-            playlists: Self.planPlaylists(snapshot, options: options, localState: localState),
+            playlists: playlists,
             presets: Self.planPresets(snapshot, options: options, localState: localState),
             widgets: widgetsAction,
             layouts: layoutsAction,
@@ -59,55 +62,86 @@ extension SyncFolderService {
         return options.conflictStrategy == .merge ? localState.favorites.union(incoming) : incoming
     }
 
-    private static func planCollections(
-        _ snapshot: SyncFolderSnapshot,
-        options: SyncFolderPullOptions,
-        localState: SyncFolderLocalState
-    ) -> SyncFolderPullPlan.CollectionsAction? {
-        guard options.selectedCategories.contains(.collections) else { return nil }
-        if options.conflictStrategy == .replace {
-            return .init(
-                replaceAll: true,
-                collectionsToCreate: snapshot.collections,
-                collectionsToUpdate: [],
-                matchedExistingIDByIncomingID: [:]
-            )
+    /// Match exact IDs before claiming any names, even when the exact match comes later in
+    /// the source. Two records with the same name must never acquire the same local identity.
+    static func matchingLocalIDs<Record: Identifiable>(
+        _ incoming: [Record], existing: [Record], name: KeyPath<Record, String>
+    ) -> [String: String] where Record.ID == String {
+        let localIDs = Set(existing.map(\.id))
+        var matched: [String: String] = [:]
+        for item in incoming where localIDs.contains(item.id) { matched[item.id] = item.id }
+        var used = Set(matched.values)
+        for item in incoming where matched[item.id] == nil {
+            let title = item[keyPath: name]
+            if let local = existing.first(where: {
+                !used.contains($0.id) && $0[keyPath: name].caseInsensitiveCompare(title) == .orderedSame
+            }) {
+                matched[item.id] = local.id
+                used.insert(local.id)
+            }
         }
-        return mergeCollectionsPlan(incomingCollections: snapshot.collections, existing: localState.collections)
+        return matched
+    }
+
+    /// Resolve a playlist's source even when the user selected only Saved playlists. New
+    /// collections get a local ID here so the collection and its playlists agree before any write.
+    private static func collectionIDs(for input: PullPlanInput) -> [String: String] {
+        guard !input.options.selectedCategories.isDisjoint(with: [.collections, .playlists]) else { return [:] }
+        let incoming = input.preview.snapshot.collections
+        let local = input.localState.collections
+        var ids = matchingLocalIDs(incoming, existing: local, name: \.name)
+        if input.options.selectedCategories.contains(.collections) {
+            for item in incoming where ids[item.id] == nil { ids[item.id] = UUID().uuidString }
+        }
+        // A playlist may refer to an existing local ID without a matching source record.
+        for item in local where ids[item.id] == nil { ids[item.id] = item.id }
+        return ids
+    }
+
+    private static func planCollections(
+        _ input: PullPlanInput,
+        collectionIDs: [String: String],
+        playlists: SyncFolderPullPlan.PlaylistsAction?,
+        notes: inout [String]
+    ) -> SyncFolderPullPlan.CollectionsAction? {
+        guard input.options.selectedCategories.contains(.collections) else { return nil }
+        let incoming = input.preview.snapshot.collections.map { item in
+            WallpaperCollection(id: collectionIDs[item.id] ?? item.id, name: item.name, wallpaperIDs: item.wallpaperIDs)
+        }
+        if input.options.conflictStrategy == .merge {
+            return mergeCollectionsPlan(incoming: incoming, existing: input.localState.collections)
+        }
+
+        var needed = input.localState.activeCollectionIDs
+        if playlists?.replaceAll != true {
+            needed.formUnion(input.localState.playlists.compactMap(\.playlist.collectionID))
+        }
+        needed.formUnion(playlists?.plansToCreate.compactMap(\.playlist.collectionID) ?? [])
+        needed.subtract(incoming.map(\.id))
+        let kept = input.localState.collections.filter { needed.contains($0.id) }
+        if !kept.isEmpty {
+            notes.append(String(localized: "Kept local collections still used by playlists."))
+        }
+        return .init(replaceAll: true, collectionsToCreate: incoming + kept, collectionsToUpdate: [])
     }
 
     private static func mergeCollectionsPlan(
-        incomingCollections: [WallpaperCollection],
-        existing: [WallpaperCollection]
+        incoming: [WallpaperCollection], existing: [WallpaperCollection]
     ) -> SyncFolderPullPlan.CollectionsAction {
         var toCreate: [WallpaperCollection] = []
         var toUpdate: [SyncFolderPullPlan.CollectionMergeUpdate] = []
-        var matchedIDMap: [String: String] = [:]
-        for incoming in incomingCollections {
-            guard let match = matchCollection(incoming, in: existing) else {
-                toCreate.append(incoming)
+        for item in incoming {
+            guard let match = existing.first(where: { $0.id == item.id }) else {
+                toCreate.append(item)
                 continue
             }
-            matchedIDMap[incoming.id] = match.id
-            let additions = addedCollectionMembers(incoming: incoming, existing: match)
+            let members = Set(match.wallpaperIDs)
+            let additions = item.wallpaperIDs.filter { !members.contains($0) }
             if !additions.isEmpty {
                 toUpdate.append(.init(existingID: match.id, addedWallpaperIDs: additions))
             }
         }
-        return .init(
-            replaceAll: false,
-            collectionsToCreate: toCreate,
-            collectionsToUpdate: toUpdate,
-            matchedExistingIDByIncomingID: matchedIDMap
-        )
-    }
-
-    private static func addedCollectionMembers(
-        incoming: WallpaperCollection,
-        existing: WallpaperCollection
-    ) -> [String] {
-        let existingMembers = Set(existing.wallpaperIDs)
-        return incoming.wallpaperIDs.filter { !existingMembers.contains($0) }
+        return .init(replaceAll: false, collectionsToCreate: toCreate, collectionsToUpdate: toUpdate)
     }
 
     private static func planMetadata(
@@ -151,16 +185,32 @@ extension SyncFolderService {
     }
 
     private static func planPlaylists(
-        _ snapshot: SyncFolderSnapshot,
-        options: SyncFolderPullOptions,
-        localState: SyncFolderLocalState
+        _ input: PullPlanInput, collectionIDs: [String: String], notes: inout [String]
     ) -> SyncFolderPullPlan.PlaylistsAction? {
-        guard options.selectedCategories.contains(.playlists) else { return nil }
-        if options.conflictStrategy == .replace {
-            return .init(replaceAll: true, plansToCreate: snapshot.playlists)
+        guard input.options.selectedCategories.contains(.playlists) else { return nil }
+        let replacing = input.options.conflictStrategy == .replace
+        let incoming = input.preview.snapshot.playlists
+        let matches = matchingLocalIDs(incoming, existing: input.localState.playlists, name: \.name)
+        var resolved: [PlaylistPlan] = []
+        var missingCollection = false
+        for item in incoming where replacing || matches[item.id] == nil {
+            var playlist = item.playlist
+            playlist.planID = nil
+            playlist.collectionID = playlist.collectionID.flatMap { collectionIDs[$0] }
+            guard playlist.source != .collection || playlist.collectionID != nil else {
+                missingCollection = true
+                continue
+            }
+            resolved.append(PlaylistPlan(id: matches[item.id] ?? UUID().uuidString, name: item.name, playlist: playlist))
         }
-        let plansToCreate = snapshot.playlists.filter { matchPlan($0, in: localState.playlists) == nil }
-        return .init(replaceAll: false, plansToCreate: plansToCreate)
+        if missingCollection {
+            if replacing {
+                notes.append(String(localized: "Saved playlists were left unchanged because a required collection is missing."))
+                return nil
+            }
+            notes.append(String(localized: "Skipped playlists whose collections are missing."))
+        }
+        return .init(replaceAll: replacing, plansToCreate: resolved)
     }
 
     private static func planPresets(

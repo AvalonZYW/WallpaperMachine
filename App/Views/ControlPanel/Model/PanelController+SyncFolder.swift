@@ -104,6 +104,8 @@ extension PanelController {
       collections: collections.collections,
       metadata: metadata.entries,
       playlists: playlists.plans,
+      activeCollectionIDs: Set(playlists.playlists.values.compactMap(\.collectionID))
+        .union(automations.focusRestore.values.compactMap(\.before.playlist.collectionID)),
       presets: presets.items,
       widgets: desktopWidgets.widgets,
       layouts: displayLayouts.layouts,
@@ -255,26 +257,25 @@ extension PanelController {
         favoritesCount = nextFavorites.count
       }
 
-      // 2. Collections (also tracks incoming collectionID -> local collectionID for playlist remapping)
-      var collectionIDMap: [String: String] = [:]
+      // 2. Collections. IDs already match the playlist references in the plan.
       var collectionsCreatedCount = 0
       var collectionsUpdatedCount = 0
       if let collectionsPlan = plan.collections {
-        collectionIDMap = collectionsPlan.matchedExistingIDByIncomingID
-        if collectionsPlan.replaceAll {
-          for existing in collections.collections {
-            try collections.delete(existing.id)
-          }
-        }
+        let previous = Dictionary(
+          localState.collections.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for update in collectionsPlan.collectionsToUpdate {
           try collections.add(update.addedWallpaperIDs, to: update.existingID)
           collectionsUpdatedCount += 1
         }
         for item in collectionsPlan.collectionsToCreate {
-          let created = try collections.create(name: item.name, wallpaperIDs: item.wallpaperIDs)
-          collectionIDMap[item.id] = created.id
-          collectionsCreatedCount += 1
+          if let existing = previous[item.id] {
+            if existing != item { collectionsUpdatedCount += 1 }
+          } else {
+            collectionsCreatedCount += 1
+          }
         }
+        try collections.importCollections(
+          collectionsPlan.collectionsToCreate, replacing: collectionsPlan.replaceAll)
       }
 
       // 3. Metadata
@@ -292,20 +293,8 @@ extension PanelController {
       // 4. Saved Playlists (including Smart Playlists)
       var playlistsAppliedCount = 0
       if let playlistsPlan = plan.playlists {
-        if playlistsPlan.replaceAll {
-          for existing in playlists.plans {
-            try playlists.deletePlan(existing.id)
-          }
-        }
-        for item in playlistsPlan.plansToCreate {
-          var playlist = item.playlist
-          playlist.planID = nil
-          if let cid = playlist.collectionID, let mapped = collectionIDMap[cid] {
-            playlist.collectionID = mapped
-          }
-          _ = try playlists.savePlan(name: item.name, playlist: playlist)
-          playlistsAppliedCount += 1
-        }
+        try playlists.importPlans(playlistsPlan.plansToCreate, replacing: playlistsPlan.replaceAll)
+        playlistsAppliedCount = playlistsPlan.plansToCreate.count
       }
 
       // 5. Portable Property Presets

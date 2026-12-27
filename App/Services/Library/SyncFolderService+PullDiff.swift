@@ -39,11 +39,12 @@ extension SyncFolderService {
         localState: SyncFolderLocalState,
         mapping: PortableDisplayMapping
     ) -> [SyncFolderCategoryDiff] {
-        [
+        let collectionIDs = matchingLocalIDs(snapshot.collections, existing: localState.collections, name: \.name)
+        return [
             diffFavorites(snapshot: snapshot, localState: localState),
-            diffCollections(snapshot: snapshot, localState: localState),
+            diffCollections(snapshot: snapshot, localState: localState, collectionIDs: collectionIDs),
             diffMetadata(snapshot: snapshot, localState: localState),
-            diffPlaylists(snapshot: snapshot, localState: localState),
+            diffPlaylists(snapshot: snapshot, localState: localState, collectionIDs: collectionIDs),
             diffPresets(snapshot: snapshot, localState: localState),
             diffWidgets(snapshot: snapshot, localState: localState, mapping: mapping),
             diffLayouts(snapshot: snapshot, localState: localState, mapping: mapping),
@@ -87,24 +88,28 @@ extension SyncFolderService {
 
     private static func diffCollections(
         snapshot: SyncFolderSnapshot,
-        localState: SyncFolderLocalState
+        localState: SyncFolderLocalState,
+        collectionIDs: [String: String]
     ) -> SyncFolderCategoryDiff {
         diffIdentifiableRecords(
             IdentifiableDiffSpec(
                 category: .collections,
                 incoming: snapshot.collections,
                 local: localState.collections,
-                classify: classifyCollectionDiff
+                classify: { incoming, existing, counts in
+                    let local = existing.first { $0.id == collectionIDs[incoming.id] }
+                    classifyCollectionDiff(incoming, local: local, counts: &counts)
+                }
             )
         )
     }
 
     private static func classifyCollectionDiff(
         _ incoming: WallpaperCollection,
-        existing: [WallpaperCollection],
+        local: WallpaperCollection?,
         counts: inout DiffAccumulator
     ) {
-        guard let local = matchCollection(incoming, in: existing) else {
+        guard let local else {
             counts.added += 1
             return
         }
@@ -170,24 +175,33 @@ extension SyncFolderService {
 
     private static func diffPlaylists(
         snapshot: SyncFolderSnapshot,
-        localState: SyncFolderLocalState
+        localState: SyncFolderLocalState,
+        collectionIDs: [String: String]
     ) -> SyncFolderCategoryDiff {
-        diffIdentifiableRecords(
+        let matches = matchingLocalIDs(snapshot.playlists, existing: localState.playlists, name: \.name)
+        return diffIdentifiableRecords(
             IdentifiableDiffSpec(
                 category: .playlists,
                 incoming: snapshot.playlists,
                 local: localState.playlists,
-                classify: classifyPlaylistDiff
+                classify: { incoming, existing, counts in
+                    var normalized = incoming
+                    if let id = incoming.playlist.collectionID, let target = collectionIDs[id] {
+                        normalized.playlist.collectionID = target
+                    }
+                    let local = existing.first { $0.id == matches[incoming.id] }
+                    classifyPlaylistDiff(normalized, local: local, counts: &counts)
+                }
             )
         )
     }
 
     private static func classifyPlaylistDiff(
         _ incoming: PlaylistPlan,
-        existing: [PlaylistPlan],
+        local: PlaylistPlan?,
         counts: inout DiffAccumulator
     ) {
-        guard let local = matchPlan(incoming, in: existing) else {
+        guard let local else {
             counts.added += 1
             return
         }
@@ -346,24 +360,6 @@ extension SyncFolderService {
             localCount: localState.videoTrims.count,
             localOnlyCount: localOnly
         )
-    }
-
-    static func matchCollection(
-        _ incoming: WallpaperCollection,
-        in existing: [WallpaperCollection]
-    ) -> WallpaperCollection? {
-        if let byID = existing.first(where: { $0.id == incoming.id }) { return byID }
-        let trimmed = incoming.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        return existing.first { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }
-    }
-
-    static func matchPlan(
-        _ incoming: PlaylistPlan,
-        in existing: [PlaylistPlan]
-    ) -> PlaylistPlan? {
-        if let byID = existing.first(where: { $0.id == incoming.id }) { return byID }
-        let trimmed = incoming.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        return existing.first { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }
     }
 
     static func widgetContentMatches(_ lhs: DesktopWidget, _ rhs: DesktopWidget) -> Bool {
