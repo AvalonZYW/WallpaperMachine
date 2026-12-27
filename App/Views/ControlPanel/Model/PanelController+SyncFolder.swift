@@ -257,26 +257,8 @@ extension PanelController {
         favoritesCount = nextFavorites.count
       }
 
-      // 2. Collections. IDs already match the playlist references in the plan.
-      var collectionsCreatedCount = 0
-      var collectionsUpdatedCount = 0
-      if let collectionsPlan = plan.collections {
-        let previous = Dictionary(
-          localState.collections.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        for update in collectionsPlan.collectionsToUpdate {
-          try collections.add(update.addedWallpaperIDs, to: update.existingID)
-          collectionsUpdatedCount += 1
-        }
-        for item in collectionsPlan.collectionsToCreate {
-          if let existing = previous[item.id] {
-            if existing != item { collectionsUpdatedCount += 1 }
-          } else {
-            collectionsCreatedCount += 1
-          }
-        }
-        try collections.importCollections(
-          collectionsPlan.collectionsToCreate, replacing: collectionsPlan.replaceAll)
-      }
+      // 2. Collections
+      let collectionCounts = try applySyncCollections(plan.collections, existing: localState.collections)
 
       // 3. Metadata
       var metadataWrittenCount = 0
@@ -346,30 +328,8 @@ extension PanelController {
         }
       }
 
-      // 7. Portable Display Layouts (ALWAYS saved with autoApplyOnConnect: false!)
-      var layoutsAppliedCount = 0
-      if let layoutsPlan = plan.layouts {
-        var skippedDueToLimit = 0
-        if layoutsPlan.replaceAll {
-          try displayLayouts.replaceFromSync(layoutsPlan.layoutsToSave)
-          layoutsAppliedCount = layoutsPlan.layoutsToSave.count
-        } else {
-          for layout in layoutsPlan.layoutsToSave {
-            if displayLayouts.layouts.count >= WallpaperDisplayLayoutStore.limit {
-              skippedDueToLimit += 1
-              continue
-            }
-            _ = try displayLayouts.save(
-              name: layout.name, assignments: layout.assignments, autoApplyOnConnect: false)
-            layoutsAppliedCount += 1
-          }
-        }
-        if skippedDueToLimit > 0 {
-          notes.append(
-            L("Skipped \(skippedDueToLimit) display layout(s) because the limit of 64 saved layouts was reached.")
-          )
-        }
-      }
+      // 7. Portable Display Layouts
+      let layoutsAppliedCount = try applySyncLayouts(plan.layouts, notes: &notes)
 
       // 8. Video Trim Ranges
       var videoTrimsAppliedCount = 0
@@ -396,8 +356,8 @@ extension PanelController {
         strategy: effectiveOptions.conflictStrategy,
         favoritesApplied: favoritesApplied,
         favoritesCount: favoritesCount,
-        collectionsCreatedCount: collectionsCreatedCount,
-        collectionsUpdatedCount: collectionsUpdatedCount,
+        collectionsCreatedCount: collectionCounts.created,
+        collectionsUpdatedCount: collectionCounts.updated,
         metadataWrittenCount: metadataWrittenCount,
         playlistsAppliedCount: playlistsAppliedCount,
         presetsAppliedCount: presetsAppliedCount,
@@ -413,6 +373,48 @@ extension PanelController {
   }
 
   // MARK: - Helpers
+
+  /// The plan has already resolved the IDs that saved and active playlists reference.
+  private func applySyncCollections(
+    _ action: SyncFolderPullPlan.CollectionsAction?, existing: [WallpaperCollection]
+  ) throws -> (created: Int, updated: Int) {
+    guard let action else { return (0, 0) }
+    let previous = Dictionary(existing.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    for update in action.collectionsToUpdate {
+      try collections.add(update.addedWallpaperIDs, to: update.existingID)
+    }
+    var created = 0
+    var updated = action.collectionsToUpdate.count
+    for item in action.collectionsToCreate {
+      guard let old = previous[item.id] else {
+        created += 1
+        continue
+      }
+      if old != item { updated += 1 }
+    }
+    try collections.importCollections(action.collectionsToCreate, replacing: action.replaceAll)
+    return (created, updated)
+  }
+
+  private func applySyncLayouts(
+    _ action: SyncFolderPullPlan.LayoutsAction?, notes: inout [String]
+  ) throws -> Int {
+    guard let action else { return 0 }
+    if action.replaceAll {
+      try displayLayouts.replaceFromSync(action.layoutsToSave)
+      return action.layoutsToSave.count
+    }
+    let remaining = max(0, WallpaperDisplayLayoutStore.limit - displayLayouts.layouts.count)
+    let batch = action.layoutsToSave.prefix(remaining)
+    for layout in batch {
+      try displayLayouts.save(name: layout.name, assignments: layout.assignments, autoApplyOnConnect: false)
+    }
+    let skipped = action.layoutsToSave.count - batch.count
+    if skipped > 0 {
+      notes.append(L("Skipped \(skipped) display layout(s) because the limit of 64 saved layouts was reached."))
+    }
+    return batch.count
+  }
 
   private func makeDefaultSyncFolderService() -> SyncFolderService {
     SyncFolderService(
