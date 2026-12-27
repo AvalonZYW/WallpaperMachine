@@ -88,7 +88,8 @@ with another Mac.
 
 - **What is exported:** strict numeric Steam Workshop wallpaper IDs (with optional display titles
   for preview), selected sanitized property presets (`WallpaperPresetDocument` entries with all
-  `retainedPath` values, external filesystem paths and binary attachments removed), portable
+  `retainedPath` values, external filesystem paths, custom app and Apple Shortcut
+  bindings and binary attachments removed), portable
   [desktop widgets](desktop-widgets.md) (static image sticker widgets are omitted, and per-Space
   UUID bindings are downgraded to show on all Spaces with a clear note), and saved display layouts
   using portable display slot IDs rather than raw hardware UUIDs.
@@ -99,7 +100,8 @@ with another Mac.
   checks JSON nesting depth (linearly before parsing) and total node counts, rejects unknown
   top-level keys, unsupported schema versions, path traversal, non-numeric Workshop IDs and
   non-portable path references, and downgrades any incoming Space-pinned widget scope to
-  `everywhere`.
+  `everywhere`. Older packs keep their other preset settings when custom app and Apple
+  Shortcut bindings are cleared during import.
 - **Interactive preview and in-place apply:** the import sheet lists which Workshop wallpapers
   are already installed versus missing, suggests a best-fit mapping from exported displays to
   currently connected displays (with an interactive picker to remap or skip each display), and

@@ -760,11 +760,11 @@ final class WallpaperPresetStore {
     for property in preset.properties {
       guard property.retainedPath == nil else { throw invalidDocument() }
       if property.kind == "file" || property.kind == "directory" {
-        if !property.usesDefault, property.value != .empty && property.value != .string("") {
+        if property.value != .empty && property.value != .string("") {
           throw WallpaperPresetError(
             message: String(localized: "External file references are not portable. Choose the files in the property editor and save a new preset."))
         }
-      } else if property.kind == "texture", !property.usesDefault, case .string(let path) = property.value {
+      } else if property.kind == "texture", case .string(let path) = property.value {
         if Self.looksLikeLocalOrUnsafePath(path) {
           throw WallpaperPresetError(
             message: String(localized: "External file references are not portable. Choose the files in the property editor and save a new preset."))
