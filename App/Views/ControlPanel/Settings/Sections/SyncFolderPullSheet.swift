@@ -59,6 +59,14 @@ struct SyncFolderPullSheet: View {
       }
       .frame(maxHeight: 440)
 
+      if warnsAboutAutomaticLayouts(connected: connected) {
+        Label("Replacing display layouts removes this Mac’s automatic layouts. Choose Merge to keep them.", systemImage: "exclamationmark.triangle")
+          .font(.panel(.footnote))
+          .foregroundStyle(theme.surface.warning.color)
+          .fixedSize(horizontal: false, vertical: true)
+          .accessibilityIdentifier("sync-replace-automatic-layouts")
+      }
+
       if let applyError {
         Text(verbatim: applyError)
           .font(.panel(.footnote))
@@ -86,6 +94,27 @@ struct SyncFolderPullSheet: View {
     }
     .padding(18)
     .frame(width: 580)
+  }
+
+  private func warnsAboutAutomaticLayouts(connected: [SetupPackTargetDisplay]) -> Bool {
+    guard conflictStrategy == .replace, selectedCategories.contains(.layouts) else { return false }
+    _ = controller.revisions.displayLayouts
+    guard controller.displayLayouts.layouts.contains(where: \.autoApplyOnConnect) else { return false }
+    return Self.wouldReplaceLayouts(preview, connected: connected, chosen: displayMapping)
+  }
+
+  /// Selecting an empty snapshot clears layouts. Skipping every mapping leaves them alone.
+  static func wouldReplaceLayouts(
+    _ preview: SyncFolderPullPreview, connected: [SetupPackTargetDisplay], chosen: [String: String?]
+  ) -> Bool {
+    let incoming = preview.snapshot.layouts
+    guard !incoming.isEmpty else { return true }
+    let mapping = PortableDisplayMapping(
+      sources: preview.sourceDisplays, targets: connected,
+      suggested: preview.suggestedDisplayMapping, chosen: chosen)
+    return incoming.contains { layout in
+      layout.assignments.contains { mapping.target(for: $0.displayID) != nil }
+    }
   }
 
   private var shouldShowDisplayMapping: Bool {

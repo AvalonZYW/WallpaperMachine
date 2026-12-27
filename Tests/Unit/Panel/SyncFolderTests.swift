@@ -254,6 +254,33 @@ final class SyncFolderTests: PanelTestCase {
     }
   }
 
+  func testLayoutReplacementWarningAgreesWithPullPlan() async throws {
+    try await withRecordingPanel { panel, _ in
+      let service = SyncFolderService(supportRoot: panel.root)
+      var local = panel.controller.makeSyncFolderLocalState()
+      local.displays = [
+        SetupPackTargetDisplay(
+          displayID: "primary", title: "Main", isPrimary: true)
+      ]
+      let source = WallpaperDisplayAssignment(displayID: "primary", displayTitle: "Main", wallpaperID: "100")
+      let layout = WallpaperDisplayLayout(name: "Remote", assignments: [source])
+      for snapshot in [SyncFolderSnapshot(), SyncFolderSnapshot(layouts: [layout])] {
+        let preview = try service.previewPull(
+          data: PortableSetupCodec.makeEncoder().encode(snapshot), folderURL: panel.root, localState: local)
+        let choices: [[String: String?]] = [[:], ["primary": "primary"], ["primary": nil], ["primary": "offline"]]
+        for choice in choices {
+          let plan = try service.preparePullPlan(
+            preview: preview,
+            options: .init(selectedCategories: [.layouts], conflictStrategy: .replace, displayMapping: choice),
+            localState: local)
+          XCTAssertEqual(
+            SyncFolderPullSheet.wouldReplaceLayouts(preview, connected: local.displays, chosen: choice),
+            plan.layouts?.replaceAll == true)
+        }
+      }
+    }
+  }
+
   func testReplaceProtectsLocalWidgetsAndLayoutsWhenAllDisplayMappingsAreSkippedOrUnavailable() async throws {
     try await withRecordingPanel { panel, _ in
       let controller = panel.controller
