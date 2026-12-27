@@ -176,6 +176,15 @@ class EnvironmentAndPathTests(unittest.TestCase):
         self.assertEqual(env["OWE_MACOSX_DEPLOYMENT_TARGET"], "15.0")
         self.assertNotIn("MACOSX_DEPLOYMENT_TARGET", env)
 
+    def test_relative_override_belongs_to_the_checkout_regardless_of_invocation_directory(self):
+        from lib import paths
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            custom = paths.resolve_build_dir(root, {"WALLPAPER_MACHINE_BUILD_DIR": "shared"})
+            self.assertEqual(custom.parent, root / "shared")
+            self.assertTrue(custom.name.endswith(paths.CHECKOUT_CACHE_SUFFIX))
+
     def test_build_dir_relocates_off_external_macos_volumes_and_honors_override(self):
         from lib import paths
 

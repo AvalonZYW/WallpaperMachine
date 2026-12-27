@@ -14,6 +14,8 @@ from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
+# Other checkouts may share the configured parent, including under a local build/ tree.
+CHECKOUT_CACHE_SUFFIX = ".wm-derived"
 
 
 def is_external_macos_checkout(root=ROOT, home=None):
@@ -37,7 +39,7 @@ def checkout_cache_name(root):
     """Two worktrees with the same folder name must never share a built app."""
     checkout = Path(root).resolve()
     digest = hashlib.sha256(os.fsencode(checkout)).hexdigest()[:16]
-    return f"{checkout.name}-{digest}"
+    return f"{checkout.name}-{digest}{CHECKOUT_CACHE_SUFFIX}"
 
 
 def resolve_build_dir(root=ROOT, environ=None, home=None):
@@ -45,7 +47,7 @@ def resolve_build_dir(root=ROOT, environ=None, home=None):
     env = os.environ if environ is None else environ
     override = env.get("WALLPAPER_MACHINE_BUILD_DIR", "").strip()
     if override:
-        parent = Path(override).expanduser().resolve()
+        parent = (Path(root) / Path(override).expanduser()).resolve()
     elif is_external_macos_checkout(root, home=home):
         target_home = Path.home() if home is None else Path(home)
         parent = target_home / "Library/Caches/WallpaperMachine/DerivedData"

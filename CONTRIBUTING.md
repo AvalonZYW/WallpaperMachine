@@ -80,6 +80,8 @@ The rules contributors trip over; [AGENTS.md](AGENTS.md) and
   stay out of Git too. Preview a cleanup with `python3 scripts/clean.py
   --dry-run`: its `--all` flag also deletes the locally delivered app, and
   `--user-assets` and `--managed-user-assets` delete live wallpaper data.
+  `--worktrees` previews build output in other idle worktrees. Add `--apply` to
+  move it into recovery folders [for review](docs/build.md#idle-worktrees).
 - **Commit agent policy, never agent state.** Shared rules for AI agents live in
   tracked files only: `AGENTS.md` (plus its `CLAUDE.md` symlink) and `docs/`.
   Agent tool directories and `CLAUDE.local.md` are Git-ignored per-machine state:
