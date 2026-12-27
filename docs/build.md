@@ -23,6 +23,19 @@ python3 scripts/build.py --configuration Release
 python3 scripts/package.py --configuration Release --install
 ```
 
+### Build output
+
+Xcode normally puts derived data and the built app in `build/`. On macOS, checkouts on a
+different volume from your home directory use a private subdirectory under
+`~/Library/Caches/WallpaperMachine/DerivedData/`. This keeps the test host and its live
+result bundle on the home volume. Finished test bundles return to `artifacts/tests/`.
+
+Set `WALLPAPER_MACHINE_BUILD_DIR` to choose a **parent** for these private directories.
+Each checkout gets a separate subdirectory so cleanup or packaging in one checkout
+cannot pick up another checkout's app. Use the same setting for building, testing,
+packaging and cleanup. The renderer always builds into `Renderer/target/` so Xcode and
+the Swift bindings use the same library.
+
 ### Release signing
 
 Published releases are signed with Developer ID (`DT6YQU64FF`), hardened runtime, secure

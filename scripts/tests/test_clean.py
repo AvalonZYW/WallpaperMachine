@@ -42,7 +42,9 @@ def project(root, name, staged=("a.png",)):
 
 class UserAssetDiscoveryTests(unittest.TestCase):
     def setUp(self):
-        self.home = Path(tempfile.mkdtemp())
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.home = Path(directory.name).resolve()
         os.environ["WALLPAPER_MACHINE_HOME"] = str(self.home / "support")
         self.library = self.home / "support/Library"
 
@@ -86,7 +88,9 @@ class ManagedUserAssetTests(unittest.TestCase):
     every pass that is not the one flag naming them has to leave them alone."""
 
     def setUp(self):
-        self.home = Path(tempfile.mkdtemp())
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.home = Path(directory.name).resolve()
         self.support = self.home / "support"
         os.environ["WALLPAPER_MACHINE_HOME"] = str(self.support)
         self.managed = self.support / clean.MANAGED_USER_ASSETS_DIR / "2001" / "cover" / "abc"
@@ -222,10 +226,94 @@ class ManagedUserAssetTests(unittest.TestCase):
         self.assertEqual(sentinel.read_text(), "preserved")
         self.assertFalse((self.repository / "build/stray.log").exists())
 
+    def run_with_build_parent(self, parent, *flags):
+        from lib.paths import resolve_build_dir
+        owned = resolve_build_dir(self.repository, {"WALLPAPER_MACHINE_BUILD_DIR": str(parent)})
+        with contextlib.ExitStack() as stack:
+            for patch in self.isolated(*flags):
+                stack.enter_context(patch)
+            stack.enter_context(mock.patch.object(clean, "BUILD", owned))
+            self.assertTrue(owned.is_relative_to(self.home))
+            self.assertEqual(clean.main(), 0)
+        return owned
+
+    def test_a_checkout_or_shared_override_cannot_enlarge_the_cleanup_scope(self):
+        source = self.repository / "App.swift"
+        source.write_text("source")
+        shared = self.home / "shared"
+        shared.mkdir()
+        sibling = shared / "other-build"
+        sibling.mkdir()
+        for parent in (shared, self.repository, self.support):
+            with self.subTest(parent=parent):
+                owned = self.run_with_build_parent(parent)
+                (owned / "Build").mkdir(parents=True)
+                self.run_with_build_parent(parent, "--all")
+                self.assertEqual(source.read_text(), "source")
+                self.assertTrue(sibling.is_dir())
+                self.assertTrue(self.asset.exists())
+                self.assertEqual(owned.exists(), parent == self.support)
+
+    def test_nested_build_override_keeps_products_and_other_checkouts(self):
+        parent = self.repository / "build/DerivedData"
+        owned = self.run_with_build_parent(parent, "--dry-run")
+        app = owned / "Build/Products/Release/WallpaperMachine.app"
+        app.mkdir(parents=True)
+        cache = owned / "Logs"
+        cache.mkdir()
+        sibling = parent / "other-checkout"
+        sibling.mkdir()
+        self.run_with_build_parent(parent)
+        self.assertTrue(app.is_dir())
+        self.assertTrue(cache.is_dir())
+        self.run_with_build_parent(parent, "--derived")
+        self.assertTrue(app.is_dir())
+        self.assertFalse(cache.exists())
+        self.run_with_build_parent(parent, "--all")
+        self.assertFalse(owned.exists())
+        self.assertTrue(sibling.is_dir())
+
+    def test_build_symlinks_do_not_expose_unrelated_files(self):
+        original = self.repository / "build"
+        saved = self.home / "keep"
+        original.rename(saved)
+        original.symlink_to(saved)
+        for flags in ((), ("--derived",), ("--all",)):
+            self.run_clean(*flags)
+            self.assertEqual((saved / "stray.log").read_text(), "stray")
+            self.assertTrue(original.is_symlink())
+
+    def test_a_disappearing_child_does_not_hide_a_remaining_directory(self):
+        target = self.repository / "artifacts"
+        with mock.patch.object(clean.shutil, "rmtree", side_effect=FileNotFoundError()) as removal:
+            with self.assertRaises(FileNotFoundError):
+                clean.remove([target], dry_run=False)
+        self.assertEqual(removal.call_count, 3)
+        self.assertTrue(target.is_dir())
+
+    def test_remove_retries_transient_enotempty_from_external_volume_metadata_race(self):
+        target = self.repository / "artifacts"
+        real_rmtree = clean.shutil.rmtree
+        calls = []
+
+        def flaky_rmtree(path, *args, **kwargs):
+            calls.append(Path(path))
+            if len(calls) == 1:
+                raise OSError(clean.errno.ENOTEMPTY, "Directory not empty", str(path))
+            return real_rmtree(path, *args, **kwargs)
+
+        with mock.patch.object(clean.shutil, "rmtree", side_effect=flaky_rmtree), \
+                contextlib.redirect_stdout(io.StringIO()):
+            clean.remove([target], dry_run=False)
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(target.exists())
+
 
 class ReclaimableTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(tempfile.mkdtemp())
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
 
     def test_a_hard_link_reports_no_reclaimable_space(self):
         source = self.root / "source.png"

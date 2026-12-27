@@ -17,12 +17,13 @@ are the system of record and nothing regenerates them, so no other flag — not
 `--all`, not `--derived`, not `--user-assets` — ever reaches them.
 """
 import argparse
+import errno
 import os
 from pathlib import Path
 import shutil
 
 from lib.glyphs import markers
-from lib.paths import ARTIFACTS, BUILD, ROOT
+from lib.paths import ARTIFACTS, BUILD, ROOT, checkout_cache_name
 
 MARK = markers()
 
@@ -56,25 +57,58 @@ MANAGED_USER_ASSETS_DIR = "UserAssets"
 STEAM_WORKSHOP = "Library/Application Support/Steam/steamapps/workshop/content/431960"
 
 
-def evidence():
-    """Regenerable evidence, wherever a script or an older layout left it."""
-    if ARTIFACTS.exists():
-        yield ARTIFACTS
-    if BUILD.is_dir():
-        for child in sorted(BUILD.iterdir()):
-            if child.name not in DERIVED_CACHES and child.name != PRODUCTS_DIR:
-                yield child
+def overlaps(first, second):
+    """Removing an ancestor is as destructive as removing a protected path directly."""
+    return first.is_relative_to(second) or second.is_relative_to(first)
+
+
+def build_roots():
+    """Only owned directories. Never treat an override's parent as disposable."""
+    local = ROOT / "build"
+    candidates = [BUILD] if BUILD == local or BUILD.name == checkout_cache_name(ROOT) else []
+    # A configured cache inside build/ can also contain products of other worktrees.
+    # In that case clean just our dedicated subdirectory, including under --all.
+    if not overlaps(local, BUILD):
+        candidates.append(local)
+    return tuple(path for path in candidates if not path.is_symlink() and path.is_dir())
+
+
+def is_inside_any(path, roots):
+    """Whether `path` equals or sits inside any directory in `roots`."""
+    return any(path == root or root in path.parents for root in roots)
+
+
+def stray_build_entries(build_dir):
+    """Stray non-Xcode entries inside a single `build/` directory."""
+    for child in sorted(build_dir.iterdir()):
+        if child.name not in DERIVED_CACHES and child.name != PRODUCTS_DIR:
+            yield child
+
+
+def stray_checkout_entries(roots):
+    """Python bytecode caches and `.DS_Store` files outside `build/`."""
     for pattern in ("**/__pycache__", "**/.DS_Store"):
         for path in sorted(ROOT.glob(pattern)):
-            if BUILD not in path.parents:
+            if not any(overlaps(path, root) for root in roots):
                 yield path
 
 
+def evidence():
+    """Regenerable evidence, wherever a script or an older layout left it."""
+    if ARTIFACTS.exists() and not overlaps(ARTIFACTS, BUILD):
+        yield ARTIFACTS
+    roots = build_roots()
+    for build_dir in roots:
+        yield from stray_build_entries(build_dir)
+    yield from stray_checkout_entries((ROOT / "build", BUILD))
+
+
 def derived():
-    for name in DERIVED_CACHES:
-        path = BUILD / name
-        if path.exists():
-            yield path
+    for build_dir in build_roots():
+        for name in DERIVED_CACHES:
+            path = build_dir / name
+            if path.exists():
+                yield path
 
 
 def support_root():
@@ -145,6 +179,23 @@ def independent_targets(paths):
     return accepted
 
 
+def remove_tree(path, attempts=3):
+    """Remove a directory tree, retrying transient `ENOTEMPTY` races (such as macOS
+    Finder or Spotlight writing `.DS_Store` on external volumes during deletion)."""
+    for attempt in range(attempts):
+        try:
+            shutil.rmtree(path)
+            return
+        except FileNotFoundError:
+            if not os.path.lexists(path):
+                return
+            if attempt + 1 >= attempts:
+                raise
+        except OSError as error:
+            if error.errno != errno.ENOTEMPTY or attempt + 1 >= attempts:
+                raise
+
+
 def remove(paths, dry_run):
     total = 0
     for path in independent_targets(paths):
@@ -155,14 +206,38 @@ def remove(paths, dry_run):
         total += size
         print(f"{MARK.step} {'would remove' if dry_run else 'removing'} {label(path)} ({size / 1e9:.2f} GB)")
         if not dry_run:
-            try:
-                shutil.rmtree(path) if directory else path.unlink(missing_ok=True)
-            except FileNotFoundError:
-                pass
+            remove_tree(path) if directory else path.unlink(missing_ok=True)
     return total
 
 
-def main():
+def all_build_targets(targets):
+    """Replace per-entry `build/` targets with the full `build/` roots themselves."""
+    roots = build_roots()
+    kept = [path for path in targets if not is_inside_any(path, roots)]
+    kept.extend(root for root in roots if root.exists())
+    return kept
+
+
+def select_targets(args):
+    """Collect cleanup targets requested by `args`."""
+    targets = list(evidence())
+    if args.all:
+        targets = all_build_targets(targets)
+    elif args.derived:
+        targets += list(derived())
+    # An override can overlap the app's data directory. No build flag grants
+    # permission to delete live data, even via a parent of the support folder.
+    protected = support_root().resolve()
+    targets = [path for path in targets if not overlaps(path.resolve(), protected)]
+    if args.user_assets:
+        targets += list(user_assets())
+    if args.managed_user_assets:
+        targets += list(managed_user_assets())
+    return targets
+
+
+def build_parser():
+    """CLI argument parser for `scripts/clean.py`."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--derived", action="store_true", help="Also clear Xcode's derived-data caches under build/.")
     parser.add_argument("--all", action="store_true", help="Remove build/ entirely, including the built app.")
@@ -176,26 +251,20 @@ def main():
                              "imported for file/directory wallpaper properties. Nothing "
                              "regenerates these; an import whose original has since moved or been "
                              "deleted is gone for good. No other flag reaches them.")
-    args = parser.parse_args()
-    targets = list(evidence())
-    if args.all:
-        targets = [path for path in targets if BUILD not in path.parents and path != BUILD]
-        if BUILD.exists():
-            targets.append(BUILD)
-    elif args.derived:
-        targets += list(derived())
-    if args.user_assets:
-        targets += list(user_assets())
-    if args.managed_user_assets:
-        targets += list(managed_user_assets())
+    return parser
+
+
+def main():
+    args = build_parser().parse_args()
+    targets = select_targets(args)
     if not targets:
         print(f"{MARK.ok} Nothing to remove.")
         return 0
     total = remove(targets, args.dry_run)
     verb = "Would reclaim" if args.dry_run else "Reclaimed"
     print(f"{MARK.ok} {verb} {total / 1e9:.2f} GB")
-    if args.all and not args.dry_run:
-        print(f"{MARK.warn} build/ is gone: rebuild with `python3 scripts/build.py --configuration Release` before running the app.")
+    if args.all and not args.dry_run and BUILD in targets:
+        print(f"{MARK.warn} {label(BUILD)} is gone: rebuild with `python3 scripts/build.py --configuration Release` before running the app.")
     return 0
 
 
