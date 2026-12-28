@@ -30,6 +30,8 @@ final class WallpaperAutomationSchedulerTests: XCTestCase {
     private var clock = Date()
     private let queue = UserCommandQueue()
     private var failures = Set<String>()
+    /// Runs while a wallpaper is on its way to a display.
+    private var whileApplying: (@MainActor () throws -> Void)?
     private var spaceVisits: [String: WallpaperSpaceVisit] = [:]
     private var calendar: Calendar {
         var calendar = Calendar(identifier: .gregorian); calendar.timeZone = TimeZone(secondsFromGMT: 0)!; return calendar
@@ -44,7 +46,7 @@ final class WallpaperAutomationSchedulerTests: XCTestCase {
         playlist.mode = .rotate; playlist.source = .list; playlist.wallpaperIDs = ["original", "other"]
         states = ["primary": .init(playlist: playlist, wallpaperID: "original"), "secondary": .init(playlist: .init(), wallpaperID: "second")]
         changes = []; restores = 0; running = true; dark = false; presentationPaused = false; onBattery = false
-        appSwitches = [:]; failures = []; targetDisplay = "primary"
+        appSwitches = [:]; failures = []; targetDisplay = "primary"; whileApplying = nil
         spaceVisits = [:]
         clock = calendar.date(from: DateComponents(year: 2026, month: 10, day: 8, hour: 10))!
     }
@@ -59,11 +61,11 @@ final class WallpaperAutomationSchedulerTests: XCTestCase {
                 try await self.queue.runReporting(slot: BridgeStore.activationSlot(displayId: display), origin: .automation, action)
             }, apply: { target, display in
                 self.changes.append((display, target))
+                try self.whileApplying?()
                 if self.failures.contains(target.id) { throw AutomationError(message: "Fixture unavailable") }
                 if target.kind == .wallpaper {
                     self.states[display]?.wallpaperID = target.id
                     self.states[display]?.playlist.mode = .off
-                    self.states[display]?.playlist.planID = nil
                 } else {
                     self.states[display]?.playlist.mode = .rotate
                     self.states[display]?.playlist.planID = target.id
@@ -347,15 +349,56 @@ final class WallpaperAutomationSchedulerTests: XCTestCase {
         XCTAssertTrue(rules.focusRestore.isEmpty)
     }
 
-    func testDeletingTheFocusSavedPlanKeepsItsCopiedPlaylistAndStillRestores() async throws {
+    func testDeletingTheFocusSavedPlanStopsItAndStillRestores() async throws {
         let original = states["primary"]
         focus.set(nil, selection: .init(target: target("temporary", .playlist), displayID: "primary"))
         let scheduler = scheduler(); scheduler.start(); defer { scheduler.stop() }; await settle()
-        states["primary"]?.playlist.planID = nil
+        states["primary"]?.playlist = DisplayPlaylist()
         try rules.forgetPlan("temporary")
         focus.set(nil); await settle()
         XCTAssertEqual(states["primary"], original)
         XCTAssertEqual(restores, 1)
+    }
+
+    func testAPlanDeletedDuringAFocusDoesNotComeBackAfterIt() async throws {
+        states["primary"]?.playlist.planID = "deleted"
+        focus.set(nil, selection: .init(target: target("focus"), displayID: "primary"))
+        let scheduler = scheduler(); scheduler.start(); defer { scheduler.stop() }; await settle()
+        states["primary"]?.playlist = DisplayPlaylist()
+        try rules.forgetPlan("deleted")
+        focus.set(nil); await settle()
+        XCTAssertEqual(states["primary"]?.playlist, DisplayPlaylist())
+        XCTAssertEqual(restores, 1)
+    }
+
+    func testAPlanDeletedWhileTheFocusWallpaperStartsDoesNotComeBack() async throws {
+        states["primary"]?.playlist.planID = "deleted"
+        whileApplying = { try self.rules.forgetPlan("deleted") }
+        focus.set(nil, selection: .init(target: target("focus"), displayID: "primary"))
+        let scheduler = scheduler(); scheduler.start(); defer { scheduler.stop() }; await settle()
+        focus.set(nil); await settle()
+        XCTAssertEqual(states["primary"], .init(playlist: DisplayPlaylist(), wallpaperID: "original"))
+    }
+
+    func testAPlanDeletedWhileTheNextFocusWallpaperFailsDoesNotComeBack() async throws {
+        states["primary"]?.playlist.planID = "deleted"
+        focus.set(nil, selection: .init(target: target("focus"), displayID: "primary"))
+        let scheduler = scheduler(); scheduler.start(); defer { scheduler.stop() }; await settle()
+        failures = ["broken"]
+        whileApplying = {
+            self.states["primary"]?.playlist = DisplayPlaylist()
+            try self.rules.forgetPlan("deleted")
+        }
+        focus.set(nil, selection: .init(target: target("broken"), displayID: "primary")); await settle()
+        XCTAssertEqual(rules.focusRestore["primary"]?.pending, false, "the first Focus wallpaper is still in place")
+        XCTAssertEqual(rules.focusRestore["primary"]?.before.playlist, DisplayPlaylist())
+
+        var chosen = DisplayPlaylist()
+        chosen.mode = .rotate
+        chosen.planID = "chosen"
+        states["primary"]?.playlist = chosen
+        focus.set(nil); await settle()
+        XCTAssertEqual(states["primary"]?.playlist, chosen, "a playlist chosen meanwhile stays")
     }
 
     func testChangingFocusKeepsTheOriginalBaselineAndPinsAnImplicitDisplay() async throws {

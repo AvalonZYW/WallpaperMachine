@@ -213,7 +213,7 @@ final class ShellRenderTests: PanelTestCase {
 
       let host = ShellFixtureHost(panel: panel)
       defer { host.close() }
-      for size in [NSSize(width: 760, height: 560), NSSize(width: 960, height: 640)] {
+      for size in [NSSize(width: 760, height: 560), NSSize(width: 960, height: 640), NSSize(width: ShellLayout.compactWidth, height: 640)] {
         host.layout(at: size)
         try await host.settle(600)
         let note = "\(Int(size.width))"
@@ -537,6 +537,169 @@ final class ShellRenderTests: PanelTestCase {
     }
   }
 
+  func testPlaylistsPageShowsThePlaylistItsDisplaysAndItsWallpapers() async throws {
+    try await withPanel { panel in
+      try await ShellFixtures.seed(panel.store, bridge: panel.bridge)
+      let controller = panel.controller
+      let ids = controller.libraryRows.prefix(3).map(\.id)
+      let evening = try await controller.createPlaylist(with: ids)
+      try await controller.renamePlaylistPlan(evening, to: "Evening shuffle")
+      let day = try await controller.createPlaylist()
+      try await controller.editPlaylist(day, by: .mode(.dayNight))
+      try await controller.applyPlaylistPlan(evening, display: "primary")
+
+      @MainActor func render() async throws -> Set<String> {
+        let size = NSRect(x: 0, y: 0, width: 760, height: 900)
+        let hosting = NSHostingView(
+          rootView: PlaylistsPage()
+            .environment(controller)
+            .environment(\.panelImages, controller.images)
+            .panelTheme(theme: controller.theme, locale: PanelLocale.shared))
+        hosting.frame = size
+        let window = NSWindow(contentRect: size, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = hosting
+        defer {
+          window.contentView = nil
+          window.close()
+        }
+        hosting.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(300))
+        hosting.layoutSubtreeIfNeeded()
+        return Set(AccessibilityElement.everything(in: hosting).map(\.identifier))
+      }
+      controller.playlistsPage.show(evening)
+      let rotating = try await render()
+      let expected: Set = [
+        "playlist-\(evening)", "playlist-\(day)", "playlist-new", "playlist-title", "playlist-rename", "playlist-type",
+        "playlist-remove-\(evening)",
+        "playlist-display-primary", "playlist-wallpaper-\(ids[0])", "playlist-add",
+      ]
+      XCTAssertEqual(expected.subtracting(rotating), [])
+      controller.playlistsPage.askToDelete(evening)
+      let deleting = try await render()
+      XCTAssertTrue(
+        deleting.isSuperset(of: [
+          "playlist-remove-cancel-\(evening)", "playlist-remove-confirm-\(evening)", "playlist-delete-note",
+        ]))
+      controller.playlistsPage.beginRename(evening)
+      XCTAssertNil(controller.playlistsPage.deletingID)
+      let renaming = try await render()
+      XCTAssertTrue(renaming.contains("playlist-name"))
+      controller.playlistsPage.show(day)
+      let dayNight = try await render()
+      XCTAssertTrue(dayNight.contains("playlist-display-primary"))
+    }
+  }
+
+  func testALongPlaylistBuildsOnlyTheRowsOnScreen() async throws {
+    try await withPanel { panel in
+      try await ShellFixtures.seed(panel.store, bridge: panel.bridge)
+      let controller = panel.controller
+      let ids = (0..<200).map { "long-\($0)" }
+      panel.store.librarySnapshot.wallpapers = ids.map { OrganizationFixtures.wallpaper($0) }
+      controller.playlistsPage.show(try await controller.createPlaylist(with: ids))
+      let hosting = NSHostingView(
+        rootView: PlaylistsPage()
+          .environment(controller)
+          .environment(\.panelImages, controller.images)
+          .panelTheme(theme: controller.theme, locale: PanelLocale.shared))
+      let size = NSRect(x: 0, y: 0, width: 760, height: 900)
+      hosting.frame = size
+      let window = NSWindow(contentRect: size, styleMask: [.borderless], backing: .buffered, defer: false)
+      window.isReleasedWhenClosed = false
+      window.contentView = hosting
+      defer {
+        window.contentView = nil
+        window.close()
+      }
+      hosting.layoutSubtreeIfNeeded()
+      try await Task.sleep(for: .milliseconds(300))
+      hosting.layoutSubtreeIfNeeded()
+      let shown = Set(AccessibilityElement.everything(in: hosting).map(\.identifier))
+      XCTAssertTrue(shown.contains("playlist-wallpaper-long-0"))
+      XCTAssertFalse(shown.contains("playlist-wallpaper-long-199"))
+    }
+  }
+
+  func testAPlaylistsWallpaperIsRemovedByItsTrashButtonOnlyOnceConfirmed() async throws {
+    try await withPanel { panel in
+      try await ShellFixtures.seed(panel.store, bridge: panel.bridge)
+      let controller = panel.controller
+      let ids = controller.libraryRows.prefix(3).map(\.id)
+      let playlist = try await controller.createPlaylist(with: ids)
+      controller.playlistsPage.show(playlist)
+      let hosting = NSHostingView(
+        rootView: PlaylistsPage()
+          .environment(controller)
+          .environment(\.panelImages, controller.images)
+          .panelTheme(theme: controller.theme, locale: PanelLocale.shared))
+      let size = NSRect(x: 0, y: 0, width: 760, height: 900)
+      hosting.frame = size
+      let window = NSWindow(contentRect: size, styleMask: [.borderless], backing: .buffered, defer: false)
+      window.isReleasedWhenClosed = false
+      window.contentView = hosting
+      defer {
+        window.contentView = nil
+        window.close()
+      }
+      @MainActor func press(_ identifier: String) async throws {
+        hosting.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(200))
+        let button = try XCTUnwrap(
+          AccessibilityElement.everything(in: hosting).first { $0.role == "AXButton" && $0.identifier == identifier },
+          identifier)
+        _ = button.object.perform(#selector(NSAccessibilityButton.accessibilityPerformPress))
+      }
+      @MainActor func listed() -> [String]? { panel.playlists.plan(id: playlist)?.playlist.wallpaperIDs }
+      try await press("playlist-remove-\(ids[1])")
+      try await press("playlist-remove-cancel-\(ids[1])")
+      try await press("playlist-remove-\(ids[1])")
+      XCTAssertEqual(listed(), ids, "asking removes nothing")
+      try await press("playlist-remove-confirm-\(ids[1])")
+      try await panel.waitUntil { listed() == [ids[0], ids[2]] }
+    }
+  }
+
+  func testTheChooserAddsTheTickedWallpapersInTheOrderTheyWereTicked() async throws {
+    try await withPanel { panel in
+      try await ShellFixtures.seed(panel.store, bridge: panel.bridge)
+      let controller = panel.controller
+      let choices = Array(controller.automationTargets.wallpapers.prefix(3))
+      var added: [[String]] = []
+      var dismissals = 0
+      let hosting = NSHostingView(
+        rootView: WallpaperThumbnailChooser(
+          title: "Add to playlist", wallpapers: choices, selected: nil, onAdd: { added.append($0) },
+          onDismiss: { dismissals += 1 }
+        )
+        .environment(controller)
+        .environment(\.panelImages, controller.images)
+        .panelTheme(theme: controller.theme, locale: PanelLocale.shared))
+      let size = NSRect(x: 0, y: 0, width: 560, height: 460)
+      hosting.frame = size
+      let window = NSWindow(contentRect: size, styleMask: [.borderless], backing: .buffered, defer: false)
+      window.isReleasedWhenClosed = false
+      window.contentView = hosting
+      defer {
+        window.contentView = nil
+        window.close()
+      }
+      @MainActor func press(_ matches: (AccessibilityElement) -> Bool) async throws {
+        hosting.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(200))
+        let button = try XCTUnwrap(
+          AccessibilityElement.everything(in: hosting).first { $0.role == "AXButton" && matches($0) })
+        _ = button.object.perform(#selector(NSAccessibilityButton.accessibilityPerformPress))
+      }
+      for index in [2, 0, 1, 0] { try await press { $0.label == choices[index].title } }
+      XCTAssertEqual(dismissals, 0, "ticking keeps the chooser open")
+      try await press { $0.identifier == "wallpaper-chooser-add" && $0.label == "Add 2 wallpapers" }
+      XCTAssertEqual(added, [[choices[2].target.id, choices[1].target.id]])
+      XCTAssertEqual(dismissals, 1)
+    }
+  }
+
   func testNowPlayingPlaylistDetailsExposesInlineStartOrderIntervalAndStopControls() async throws {
     try await withPanel { panel in
       try await ShellFixtures.seed(panel.store, bridge: panel.bridge)
@@ -596,6 +759,12 @@ final class ShellRenderTests: PanelTestCase {
       XCTAssertTrue(rotatingRender.ids.contains("now-playing-playlist-order"))
       XCTAssertTrue(rotatingRender.ids.contains("now-playing-playlist-interval"))
       XCTAssertFalse(rotatingRender.ids.contains("now-playing-playlist-start"))
+      XCTAssertTrue(rotatingRender.ids.contains("now-playing-playlist-pause"))
+
+      panel.playlists.setHold(.userPaused, on: "primary")
+      let pausedRender = try await renderIdentifiers()
+      XCTAssertTrue(pausedRender.ids.contains("now-playing-playlist-resume"))
+      XCTAssertFalse(pausedRender.ids.contains("now-playing-playlist-pause"))
     }
   }
 }

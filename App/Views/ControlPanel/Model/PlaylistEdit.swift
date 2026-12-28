@@ -25,7 +25,7 @@ enum PlaylistEdit: Equatable, Sendable {
   case nightStart(ClockMinute)
 }
 
-/// What the How often menu can choose: a time, a number of minutes, the unlock or the end of a video.
+/// What the Change wallpaper menu can choose: a time, a number of minutes, the unlock or the end of a video.
 enum IntervalChoice: Hashable, Sendable {
   /// One of `presets`, the times the menu lists.
   case preset(Int)
@@ -161,7 +161,7 @@ enum PlaylistSourceChoice: Hashable, Sendable {
   }
 }
 
-/// Formatting and offered values for the "Skip recently used" menu.
+/// Formatting and offered values for the "Skip recently shown" menu.
 enum SkipRecentChoice {
   static let presets = DisplayPlaylist.skipRecentDayChoices
 
