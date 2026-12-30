@@ -415,11 +415,12 @@ private:
 
 TEST(SoundStreamTest, TheOutputWorkerPlaysAScenesSoundOnceToItsEnd)
 {
-    // The worker pulls from the stream on its own thread whether or not anything
-    // listens: the null backend discards the audio, so nothing is ever heard.
+    // The worker pulls from the stream on its own thread while unmuted on the
+    // null backend (which discards the audio, so nothing is ever heard), and
+    // muting releases the device completely.
     for (const auto& bytes : { Mp3(), Ogg(), MakeWav(WavFormat::Int16, 1, 44'100, 9'000) }) {
         SoundManager manager(SoundManager::OutputBackend::Null);
-        manager.SetMuted(true);
+        manager.SetMuted(false);
         auto tap = std::make_shared<TapStream>(
             CreateSoundStream(MemoryStream(bytes), { 2, 48'000 }, { .loop = false }));
         manager.MountStream(tap);
@@ -433,7 +434,9 @@ TEST(SoundStreamTest, TheOutputWorkerPlaysAScenesSoundOnceToItsEnd)
         // once, complete, at that layout's rate.
         const auto decoded = Decode(bytes, { desc.channels, desc.sampleRate });
         EXPECT_EQ(tap->Frames(), decoded.size() / desc.channels);
+        manager.SetMuted(true);
         EXPECT_FALSE(manager.OutputStarted());
+        EXPECT_FALSE(manager.OutputInitialized());
     }
 }
 

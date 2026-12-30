@@ -51,8 +51,8 @@ public:
 
     void PassDeviceDesc(const miniaudio::DeviceDesc& desc) override {
         HaltWorker();
-        if (m_ss) m_ss->PassDesc({ desc.phyChannels, desc.sampleRate });
         const bool usable = desc.phyChannels != 0 && desc.sampleRate != 0;
+        if (usable && m_ss) m_ss->PassDesc({ desc.phyChannels, desc.sampleRate });
         {
             std::lock_guard<std::mutex> layout { m_layout_mutex };
             m_ready.store(0, std::memory_order_relaxed);
@@ -211,5 +211,6 @@ float SoundManager::Volume() const { return pImpl->device->Volume(); }
 bool SoundManager::Muted() const { return pImpl->device->Muted(); }
 void SoundManager::SetMuted(bool v) { pImpl->device->SetMuted(v); }
 void SoundManager::SetVolume(float v) { pImpl->device->SetVolume(v); }
+bool SoundManager::OutputInitialized() const { return pImpl->device->IsInited(); }
 bool SoundManager::OutputStarted() const { return pImpl->device->IsStarted(); }
 uint64_t SoundManager::OutputStarts() const { return pImpl->device->Starts(); }

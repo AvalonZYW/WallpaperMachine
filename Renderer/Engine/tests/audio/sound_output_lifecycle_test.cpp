@@ -65,22 +65,28 @@ bool StreamAdvances(const CountingStream& stream) {
 
 TEST(SoundOutputLifecycleTest, DeviceRunsOnlyWithChannelsWhilePlayingUnmuted) {
     SoundManager sm(SoundManager::OutputBackend::Null);
+    EXPECT_FALSE(sm.OutputInitialized()) << "after construction";
     EXPECT_FALSE(sm.OutputStarted()) << "after construction";
 
     sm.SetMuted(true);
+    EXPECT_FALSE(sm.OutputInitialized()) << "muted with no channels";
     EXPECT_FALSE(sm.OutputStarted()) << "muted with no channels";
     sm.SetMuted(false);
+    EXPECT_FALSE(sm.OutputInitialized()) << "unmuted with no channels";
     EXPECT_FALSE(sm.OutputStarted()) << "unmuted with no channels";
 
     LoadScene(sm, true);
+    EXPECT_FALSE(sm.OutputInitialized()) << "load without sound layers";
     EXPECT_FALSE(sm.OutputStarted()) << "load without sound layers";
 
     auto stream = std::make_shared<CountingStream>();
     sm.MountStream(stream);
+    EXPECT_TRUE(sm.OutputInitialized()) << "mounted, playing, unmuted";
     EXPECT_TRUE(sm.OutputStarted()) << "mounted, playing, unmuted";
     EXPECT_TRUE(StreamAdvances(*stream));
 
     sm.Pause();
+    EXPECT_FALSE(sm.OutputInitialized()) << "paused";
     EXPECT_FALSE(sm.OutputStarted()) << "paused";
     ASSERT_TRUE(StreamSettles(*stream));
     const auto paused_frames = stream->Frames();
@@ -88,10 +94,12 @@ TEST(SoundOutputLifecycleTest, DeviceRunsOnlyWithChannelsWhilePlayingUnmuted) {
     EXPECT_EQ(stream->Frames(), paused_frames) << "stream position frozen while paused";
 
     sm.Play();
+    EXPECT_TRUE(sm.OutputInitialized()) << "resumed";
     EXPECT_TRUE(sm.OutputStarted()) << "resumed";
     EXPECT_TRUE(StreamAdvances(*stream));
 
     sm.SetMuted(true);
+    EXPECT_FALSE(sm.OutputInitialized()) << "muted";
     EXPECT_FALSE(sm.OutputStarted()) << "muted";
     ASSERT_TRUE(StreamSettles(*stream));
     const auto muted_frames = stream->Frames();
@@ -99,17 +107,22 @@ TEST(SoundOutputLifecycleTest, DeviceRunsOnlyWithChannelsWhilePlayingUnmuted) {
     EXPECT_EQ(stream->Frames(), muted_frames) << "stream position frozen while muted";
 
     sm.SetMuted(false);
+    EXPECT_TRUE(sm.OutputInitialized()) << "unmuted";
     EXPECT_TRUE(sm.OutputStarted()) << "unmuted";
 
     sm.UnMountAll();
+    EXPECT_FALSE(sm.OutputInitialized()) << "after UnMountAll";
     EXPECT_FALSE(sm.OutputStarted()) << "after UnMountAll";
     sm.Pause();
     sm.Play();
+    EXPECT_FALSE(sm.OutputInitialized()) << "play with no channels";
     EXPECT_FALSE(sm.OutputStarted()) << "play with no channels";
 
     sm.MountStream(std::make_shared<CountingStream>());
+    EXPECT_TRUE(sm.OutputInitialized()) << "remount while playing";
     EXPECT_TRUE(sm.OutputStarted()) << "remount while playing";
     LoadScene(sm, false);
+    EXPECT_FALSE(sm.OutputInitialized()) << "reload unmounts previous layers";
     EXPECT_FALSE(sm.OutputStarted()) << "reload unmounts previous layers";
 }
 
@@ -117,12 +130,15 @@ TEST(SoundOutputLifecycleTest, MutedHostNeverStartsOutput) {
     // Lock-screen extension: muted before the scene loads.
     SoundManager sm(SoundManager::OutputBackend::Null);
     sm.SetMuted(true);
+    EXPECT_FALSE(sm.OutputInitialized());
     EXPECT_FALSE(sm.OutputStarted());
     LoadScene(sm, true);
     sm.MountStream(std::make_shared<CountingStream>());
+    EXPECT_FALSE(sm.OutputInitialized());
     EXPECT_FALSE(sm.OutputStarted());
     sm.Pause();
     sm.Play();
+    EXPECT_FALSE(sm.OutputInitialized());
     EXPECT_FALSE(sm.OutputStarted());
 }
 
@@ -130,8 +146,10 @@ TEST(SoundOutputLifecycleTest, PausedBeforeMountDoesNotStartOutput) {
     SoundManager sm(SoundManager::OutputBackend::Null);
     auto         stream = std::make_shared<CountingStream>();
     sm.MountStream(stream);
+    EXPECT_FALSE(sm.OutputInitialized()) << "never played";
     EXPECT_FALSE(sm.OutputStarted()) << "never played";
     sm.Play();
+    EXPECT_TRUE(sm.OutputInitialized());
     EXPECT_TRUE(sm.OutputStarted());
 }
 
@@ -141,13 +159,16 @@ TEST(SoundOutputLifecycleTest, ZeroVolumeStopsAndAvoidsStartingOutput) {
     LoadScene(sm, true);
     auto stream = std::make_shared<CountingStream>();
     sm.MountStream(stream);
+    EXPECT_FALSE(sm.OutputInitialized()) << "volume 0 must not init CoreAudio output";
     EXPECT_FALSE(sm.OutputStarted()) << "volume 0 must not start CoreAudio output";
 
     sm.SetVolume(0.5f);
+    EXPECT_TRUE(sm.OutputInitialized()) << "raising volume above 0 inits output";
     EXPECT_TRUE(sm.OutputStarted()) << "raising volume above 0 starts output";
     EXPECT_TRUE(StreamAdvances(*stream));
 
     sm.SetVolume(0.0f);
+    EXPECT_FALSE(sm.OutputInitialized()) << "lowering volume to 0 releases output";
     EXPECT_FALSE(sm.OutputStarted()) << "lowering volume to 0 stops output";
     ASSERT_TRUE(StreamSettles(*stream));
     const auto silent_frames = stream->Frames();
@@ -155,6 +176,7 @@ TEST(SoundOutputLifecycleTest, ZeroVolumeStopsAndAvoidsStartingOutput) {
     EXPECT_EQ(stream->Frames(), silent_frames) << "stream position frozen at volume 0";
 
     sm.SetVolume(0.25f);
+    EXPECT_TRUE(sm.OutputInitialized()) << "restoring volume reinits output";
     EXPECT_TRUE(sm.OutputStarted()) << "restoring volume restarts output";
 }
 

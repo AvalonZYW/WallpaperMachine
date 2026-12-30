@@ -36,6 +36,8 @@ final class VideoWallpaperPreviewSurface: WallpaperPreviewSurface {
     private var looperObservation: NSKeyValueObservation?
     private var compositionTask: Task<Void, Never>?
     private var avAsset: AVURLAsset?
+    private var mediaURL: URL?
+    private var hasAudioTrack = false
     private var loopRange = CMTimeRange.invalid
     private var webM: WebMPlayer?
     private var previewRate: Double?
@@ -164,7 +166,10 @@ final class VideoWallpaperPreviewSurface: WallpaperPreviewSurface {
     }
 
     private func playWithAVFoundation(url: URL) async throws {
+        mediaURL = url
         let asset = AVURLAsset(url: url)
+        let audioTracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
+        hasAudioTrack = !audioTracks.isEmpty
         let range = await NativeVideoPlayer.loopRange(of: asset)
         try Task.checkCancellation()
         guard !stopped else { throw CancellationError() }
@@ -197,7 +202,14 @@ final class VideoWallpaperPreviewSurface: WallpaperPreviewSurface {
         player.isMuted = muted
         player.volume = request.volume
         player.preventsDisplaySleepDuringVideoPlayback = false
-        let item = AVPlayerItem(asset: asset)
+        let item: AVPlayerItem
+        if muted, hasAudioTrack, SilentVideoAudio.isReleased, let url = mediaURL,
+           let stripped = await NativeVideoPlayer.videoOnlyItem(url: url)
+        {
+            item = stripped
+        } else {
+            item = AVPlayerItem(asset: asset)
+        }
         try await colorPipeline.configure(item)
         try Task.checkCancellation()
         guard !stopped else { throw CancellationError() }
@@ -242,7 +254,14 @@ final class VideoWallpaperPreviewSurface: WallpaperPreviewSurface {
         compositionTask?.cancel()
         compositionTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let item = AVPlayerItem(asset: asset)
+            let item: AVPlayerItem
+            if self.muted, self.hasAudioTrack, SilentVideoAudio.isReleased, let url = self.mediaURL,
+               let stripped = await NativeVideoPlayer.videoOnlyItem(url: url)
+            {
+                item = stripped
+            } else {
+                item = AVPlayerItem(asset: asset)
+            }
             do { try await self.colorPipeline.configure(item) }
             catch is CancellationError { return }
             catch { self.failed(error.localizedDescription); return }
@@ -300,9 +319,13 @@ final class VideoWallpaperPreviewSurface: WallpaperPreviewSurface {
     }
 
     func setMuted(_ muted: Bool) throws {
+        let changed = self.muted != muted
         self.muted = muted
         avPlayer?.isMuted = muted
         webM?.setVolume(request.volume, muted: muted)
+        if changed, avPlayer != nil, hasAudioTrack, SilentVideoAudio.isReleased {
+            reloadComposition()
+        }
     }
 
     /// A video has no properties to follow.
@@ -350,6 +373,8 @@ final class VideoWallpaperPreviewSurface: WallpaperPreviewSurface {
         compositionTask?.cancel()
         compositionTask = nil
         avAsset = nil
+        mediaURL = nil
+        hasAudioTrack = false
         looperObservation = nil
         observations.removeAll()
         avPlayer?.pause()

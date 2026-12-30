@@ -72,12 +72,10 @@ final class NativeVideoPlaybackFailureTests: XCTestCase {
             "the picture keeps its full length, so the loop seam does not move")
     }
 
-    /// The audio track switched off while a clip cannot be heard is the one
-    /// the platform would play, and switching it back on restores that only
-    /// when there is exactly one: with several, the platform's choice between
-    /// them is not known, and the clip keeps its sound running muted.
-    func testOnlyAClipWithOneEnabledAudioTrackHasItsSoundSwitchedOff() async throws {
-        func silenceable(_ name: String, audio: [Bool]?) async throws -> (CMPersistentTrackID?, [CMPersistentTrackID]) {
+    /// Every audio track the container marks enabled is collected so muting
+    /// switches off single- and multi-track containers alike.
+    func testAllEnabledAudioTracksAreMarkedSilenceable() async throws {
+        func silenceable(_ name: String, audio: [Bool]?) async throws -> (Set<CMPersistentTrackID>, [CMPersistentTrackID]) {
             var request = SyntheticVideoFixture.Request.constantRate(
                 name: name, numerator: 30, denominator: 1, frames: 10)
             if let audio {
@@ -87,19 +85,19 @@ final class NativeVideoPlaybackFailureTests: XCTestCase {
             let asset = AVURLAsset(url: try await SyntheticVideoFixture.write(request, into: directory))
             let tracks = try await asset.loadTracks(withMediaType: .audio)
             XCTAssertEqual(tracks.count, audio?.count ?? 0, "\(name): the fixture's audio tracks")
-            return (await NativeVideoPlayer.silenceableAudioTrack(of: asset), tracks.map(\.trackID))
+            return (await NativeVideoPlayer.silenceableAudioTracks(of: asset), tracks.map(\.trackID))
         }
 
         let (one, oneIDs) = try await silenceable("one-audio", audio: [true])
-        XCTAssertEqual(one, oneIDs.first)
+        XCTAssertEqual(one, Set(oneIDs))
         let (beside, besideIDs) = try await silenceable("one-enabled-one-not", audio: [false, true])
-        XCTAssertEqual(beside, besideIDs.last, "a track the file leaves off is never played, so it does not count")
-        let (two, _) = try await silenceable("two-enabled", audio: [true, true])
-        XCTAssertNil(two)
+        XCTAssertEqual(beside, Set([besideIDs[1]]), "a track the file leaves off is never played, so it does not count")
+        let (two, twoIDs) = try await silenceable("two-enabled", audio: [true, true])
+        XCTAssertEqual(two, Set(twoIDs))
         let (none, _) = try await silenceable("no-audio", audio: nil)
-        XCTAssertNil(none)
+        XCTAssertTrue(none.isEmpty)
         let (off, _) = try await silenceable("only-disabled", audio: [false])
-        XCTAssertNil(off)
+        XCTAssertTrue(off.isEmpty)
     }
 
     func testASilentClipHasNoAudioToLeaveOut() async throws {

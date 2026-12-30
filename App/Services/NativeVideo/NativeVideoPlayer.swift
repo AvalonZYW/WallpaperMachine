@@ -131,11 +131,20 @@ final class NativeVideoPlayer {
     /// neither decoded nor sent to an output (`SilentVideoAudio`).
     private var audible = true
     private let releasesSilentAudio: Bool
-    /// The file's one audio track its container marks enabled: the track the
-    /// platform plays when the clip is heard, and the one switched off while it
-    /// is not. `nil` when the file has no such track or several the platform
-    /// chooses between; that clip keeps its sound running muted, as before.
-    private var silenceableAudioTrack: CMPersistentTrackID?
+    /// The file's audio tracks its container marks enabled: switched off while
+    /// the clip cannot be heard, and restored when it becomes audible again.
+    private var silenceableAudioTracks: Set<CMPersistentTrackID> = []
+    /// Whether the loaded media file contains any audio track.
+    private var hasAudioTrack = false
+    /// Whether the active `AVPlayerLooper` template was built as a video-only
+    /// composition (either because audio failed or because playback is silent).
+    private var playingVideoOnly = false
+    /// Set when audibility flips while a load or reload task is already in flight
+    /// so the task switches to the matching video-only / full item before starting.
+    private var pendingAudioModeReload = false
+    private var wantsVideoOnlyItem: Bool {
+        audioDropped || (releasesSilentAudio && !audible && hasAudioTrack)
+    }
     /// The `tracks` observation of each copy of the item the looper plays: a
     /// copy's tracks exist only once it has loaded, and its audio track has to
     /// be set before the platform prepares the copy to play. Emptied with the looper.
@@ -502,33 +511,60 @@ final class NativeVideoPlayer {
         return time
     }
 
+    /// Builds either a video-only composition (when requested and available) or
+    /// the full asset item.
+    private nonisolated static func makePlaybackItem(
+        url: URL, videoOnly: Bool
+    ) async -> (item: AVPlayerItem?, isVideoOnly: Bool) {
+        if videoOnly, let stripped = await videoOnlyItem(url: url) {
+            return (stripped, true)
+        }
+        return (AVPlayerItem(url: url), false)
+    }
+
     /// The item rebuilt from the file at the time it was playing, with or without the colour
-    /// composition or an updated A–B loop trim range. Not a repair, so the recovery allowance is
-    /// not spent.
+    /// composition, an updated A–B loop trim range, or a video-only track for silent playback.
+    /// Not a repair, so the recovery allowance is not spent.
     private func reloadItem(reason: String) {
         guard !stopped, !failureReported, let mediaURL, rebuild == nil else { return }
-        let silent = audioDropped
         let requestedTrim = trimRange
+        let requestedVideoOnly = wantsVideoOnlyItem
         pendingTrimReload = false
+        pendingAudioModeReload = false
         AppLog.debug("native video: reloading the item (\(reason))")
         rebuild = Task { @MainActor [weak self] in
             var appliedTrim = requestedTrim
-            let item = silent ? await Self.videoOnlyItem(url: mediaURL) : AVPlayerItem(url: mediaURL)
+            var appliedVideoOnly = requestedVideoOnly
+            var (item, isVideoOnly) = await Self.makePlaybackItem(url: mediaURL, videoOnly: appliedVideoOnly)
             var range = CMTimeRange.invalid
             if let item { range = await Self.loopRange(of: item.asset, trim: appliedTrim) }
             guard let self, !self.stopped, !Task.isCancelled else { return }
             if let item, !(await self.attachComposition(to: item)) { self.rebuild = nil; return }
             guard !self.stopped, !Task.isCancelled else { return }
-            if let item {
-                while self.pendingTrimReload || self.trimRange != appliedTrim {
+            if item != nil {
+                while self.pendingTrimReload || self.trimRange != appliedTrim
+                    || self.pendingAudioModeReload || self.wantsVideoOnlyItem != appliedVideoOnly
+                {
+                    let audioChanged = self.pendingAudioModeReload || self.wantsVideoOnlyItem != appliedVideoOnly
                     self.pendingTrimReload = false
+                    self.pendingAudioModeReload = false
                     appliedTrim = self.trimRange
-                    range = await Self.loopRange(of: item.asset, trim: appliedTrim)
+                    appliedVideoOnly = self.wantsVideoOnlyItem
+                    if audioChanged {
+                        (item, isVideoOnly) = await Self.makePlaybackItem(url: mediaURL, videoOnly: appliedVideoOnly)
+                        guard let newItem = item else { break }
+                        range = await Self.loopRange(of: newItem.asset, trim: appliedTrim)
+                        guard !self.stopped, !Task.isCancelled else { return }
+                        if !(await self.attachComposition(to: newItem)) { self.rebuild = nil; return }
+                    } else if let current = item {
+                        range = await Self.loopRange(of: current.asset, trim: appliedTrim)
+                    }
                     guard !self.stopped, !Task.isCancelled else { return }
                 }
             }
             self.rebuild = nil
             guard let item else { return }
+            self.playingVideoOnly = isVideoOnly
             // Preparation leaves the old item usable: playback and seeks during its awaits
             // must carry over. `start` also reads the current pause/suspension state.
             let time = self.player.currentItem?.currentTime() ?? .zero
@@ -571,44 +607,66 @@ final class NativeVideoPlayer {
 
     func load(url: URL) {
         mediaURL = url
-        let item = AVPlayerItem(url: url)
         // Held as the pending rebuild so a repair cannot start an item of its
         // own before this one is playing, and `stop()` cancels it.
         let releasesSilentAudio = self.releasesSilentAudio
         let initialTrim = trimRange
         pendingTrimReload = false
+        pendingAudioModeReload = false
         rebuild = Task { @MainActor [weak self] in
-            var appliedTrim = initialTrim
-            var range = await Self.loopRange(of: item.asset, trim: appliedTrim)
-            // Every rebuild reopens this same file, so its tracks are read once.
-            let audioTrack = releasesSilentAudio ? await Self.silenceableAudioTrack(of: item.asset) : nil
+            let probeAsset = AVURLAsset(url: url)
+            let audioTracks = (try? await probeAsset.loadTracks(withMediaType: .audio)) ?? []
+            let enabledTracks = releasesSilentAudio ? await Self.silenceableAudioTracks(of: probeAsset) : []
             guard let self, !self.stopped, !Task.isCancelled else { return }
-            self.silenceableAudioTrack = audioTrack
+            self.hasAudioTrack = !audioTracks.isEmpty
+            self.silenceableAudioTracks = enabledTracks
+
+            var appliedTrim = initialTrim
+            var appliedVideoOnly = self.wantsVideoOnlyItem
+            var (builtItem, isVideoOnly) = await Self.makePlaybackItem(url: url, videoOnly: appliedVideoOnly)
+            guard let initialItem = builtItem else { self.rebuild = nil; return }
+            var item = initialItem
+            var range = await Self.loopRange(of: item.asset, trim: appliedTrim)
+            guard !self.stopped, !Task.isCancelled else { return }
             guard await self.attachComposition(to: item) else { self.rebuild = nil; return }
             guard !self.stopped, !Task.isCancelled else { return }
-            // Recompute `loopRange` before first `start` when `setTrimRange` arrived during load
-            // (e.g. `NativeVideoWallpaperHost.update` applying a saved trim), avoiding a frame-0
-            // flash and an extra `AVPlayerLooper` creation.
-            while self.pendingTrimReload || self.trimRange != appliedTrim {
+            // Recompute `loopRange` or audio mode before first `start` when `setTrimRange` or
+            // `setVolume` arrived during load, avoiding a frame-0 flash, an extra `AVPlayerLooper`
+            // creation, or starting CoreAudio while already muted.
+            while self.pendingTrimReload || self.trimRange != appliedTrim
+                || self.pendingAudioModeReload || self.wantsVideoOnlyItem != appliedVideoOnly
+            {
+                let audioChanged = self.pendingAudioModeReload || self.wantsVideoOnlyItem != appliedVideoOnly
                 self.pendingTrimReload = false
+                self.pendingAudioModeReload = false
                 appliedTrim = self.trimRange
-                range = await Self.loopRange(of: item.asset, trim: appliedTrim)
+                appliedVideoOnly = self.wantsVideoOnlyItem
+                if audioChanged {
+                    (builtItem, isVideoOnly) = await Self.makePlaybackItem(url: url, videoOnly: appliedVideoOnly)
+                    guard let nextItem = builtItem else { self.rebuild = nil; return }
+                    item = nextItem
+                    range = await Self.loopRange(of: item.asset, trim: appliedTrim)
+                    guard !self.stopped, !Task.isCancelled else { return }
+                    guard await self.attachComposition(to: item) else { self.rebuild = nil; return }
+                } else {
+                    range = await Self.loopRange(of: item.asset, trim: appliedTrim)
+                }
                 guard !self.stopped, !Task.isCancelled else { return }
             }
             self.rebuild = nil
+            self.playingVideoOnly = isVideoOnly
             self.start(item, looping: range)
         }
     }
 
-    /// The file's only audio track that its container marks enabled, or `nil`
-    /// when it has none or several. One such track is the one the platform
-    /// plays, so switching it back on restores exactly what it chose; between
-    /// several, its choice is not known here, and that clip is left alone.
-    nonisolated static func silenceableAudioTrack(of asset: AVAsset) async -> CMPersistentTrackID? {
-        guard let tracks = try? await asset.loadTracks(withMediaType: .audio) else { return nil }
-        var enabled: [CMPersistentTrackID] = []
-        for track in tracks where (try? await track.load(.isEnabled)) == true { enabled.append(track.trackID) }
-        return enabled.count == 1 ? enabled[0] : nil
+    /// All audio tracks the container marks enabled. Switching every enabled
+    /// track off while muted prevents AVFoundation from spinning up an audio
+    /// output even for multi-track containers.
+    nonisolated static func silenceableAudioTracks(of asset: AVAsset) async -> Set<CMPersistentTrackID> {
+        guard let tracks = try? await asset.loadTracks(withMediaType: .audio) else { return [] }
+        var enabled: Set<CMPersistentTrackID> = []
+        for track in tracks where (try? await track.load(.isEnabled)) == true { enabled.insert(track.trackID) }
+        return enabled
     }
 
     /// The stretch of the file one pass of the loop plays: the video track's
@@ -921,6 +979,7 @@ final class NativeVideoPlayer {
                 self.reportPreparationFailure(detail)
                 return
             }
+            self.playingVideoOnly = true
             self.releaseItem()
             self.droppedAudioDetail = detail
             self.onAudioDropped?(detail)
@@ -984,16 +1043,12 @@ final class NativeVideoPlayer {
         AppLog.debug(
             "native video: restarting playback (\(reason)); rebuild \(recovery.spent) of "
                 + "\(recovery.policy.maximum); \(stateSummary)")
-        let silent = audioDropped
+        let requestedVideoOnly = wantsVideoOnlyItem
         let requestedTrim = trimRange
         pendingTrimReload = false
+        pendingAudioModeReload = false
         rebuild = Task { @MainActor [weak self] in
-            let item: AVPlayerItem?
-            if silent {
-                item = await Self.videoOnlyItem(url: mediaURL)
-            } else {
-                item = AVPlayerItem(url: mediaURL)
-            }
+            let (item, isVideoOnly) = await Self.makePlaybackItem(url: mediaURL, videoOnly: requestedVideoOnly)
             var range = CMTimeRange.invalid
             if let item { range = await Self.loopRange(of: item.asset, trim: requestedTrim) }
             guard let self, !self.stopped, !Task.isCancelled else { return }
@@ -1004,10 +1059,13 @@ final class NativeVideoPlayer {
                 self.reportPreparationFailure("the clip could not be reopened for a restart")
                 return
             }
+            self.playingVideoOnly = isVideoOnly
             self.releaseItem(cancellingCheck: !keepingCheck)
             self.start(item, looping: range)
-            if self.pendingTrimReload || self.trimRange != requestedTrim {
-                self.reloadItem(reason: "the loop trim range changed during restart")
+            if self.pendingTrimReload || self.trimRange != requestedTrim
+                || self.pendingAudioModeReload || self.wantsVideoOnlyItem != isVideoOnly
+            {
+                self.reloadItem(reason: "the loop trim range or audio mode changed during restart")
             }
         }
         return true
@@ -1099,10 +1157,11 @@ final class NativeVideoPlayer {
     }
 
     /// The volume and mute. A clip that cannot be heard (muted, or at zero
-    /// volume) has its audio track switched off on every copy the looper
-    /// plays, so nothing decodes its sound and no audio output runs for it:
-    /// muting the player alone still starts the audio output. The item is not
-    /// rebuilt either way, and the picture is not touched.
+    /// volume) switches off all enabled audio tracks on every queued copy for
+    /// immediate silence and, when the file has an audio track, reloads with a
+    /// video-only composition so AVFoundation never opens a CoreAudio output
+    /// (preventing silent AirPods hijacking). Becoming audible reloads the
+    /// full item at the current position without disturbing `audioDropped`.
     func setVolume(_ volume: Float, muted: Bool) {
         player.volume = max(0, min(volume, 1))
         player.isMuted = muted
@@ -1111,13 +1170,19 @@ final class NativeVideoPlayer {
         self.audible = audible
         followLoopCopies()
         for item in looper?.loopingPlayerItems ?? [] { applyAudibility(to: item) }
+        guard releasesSilentAudio, !stopped, !audioDropped, hasAudioTrack, mediaURL != nil else { return }
+        if rebuild != nil {
+            pendingAudioModeReload = true
+        } else if looper != nil, playingVideoOnly != !audible {
+            reloadItem(reason: audible ? "audio unmuted" : "audio muted")
+        }
     }
 
     /// Follows every copy the looper has made that is not followed yet,
-    /// setting its audio track at once and again whenever its tracks load.
+    /// setting its audio tracks at once and again whenever its tracks load.
     private func followLoopCopies() {
         // A clip already playing without its audio has none to switch off.
-        guard releasesSilentAudio, !stopped, !audioDropped, silenceableAudioTrack != nil, let looper else { return }
+        guard releasesSilentAudio, !stopped, !audioDropped, !playingVideoOnly, !silenceableAudioTracks.isEmpty, let looper else { return }
         // A copy the looper no longer holds is forgotten, so a new copy at a reused address
         // is followed afresh rather than taken for one already switched off.
         let current = Set(looper.loopingPlayerItems.map(ObjectIdentifier.init))
@@ -1138,18 +1203,18 @@ final class NativeVideoPlayer {
         }
     }
 
-    /// Sets a copy's audio track for whether the clip can be heard. It is
-    /// switched off explicitly even while it reads as off: the platform chooses
+    /// Sets a copy's audio tracks for whether the clip can be heard. They are
+    /// switched off explicitly even while they read as off: the platform chooses
     /// a copy's tracks only when it prepares it, and then turns on, and starts
     /// the audio output for, every track nobody switched off.
     private func applyAudibility(to item: AVPlayerItem) {
         let key = ObjectIdentifier(item)
-        guard !stopped, let trackID = silenceableAudioTrack, copyObservations[key] != nil else { return }
+        guard !stopped, !silenceableAudioTracks.isEmpty, copyObservations[key] != nil else { return }
         // A copy that was never switched off keeps the platform's own choice.
         if audible && !silencedCopies.contains(key) { return }
         for track in item.tracks {
             // The media type too: a composition numbers its own tracks.
-            guard let asset = track.assetTrack, asset.trackID == trackID, asset.mediaType == .audio else { continue }
+            guard let asset = track.assetTrack, silenceableAudioTracks.contains(asset.trackID), asset.mediaType == .audio else { continue }
             track.isEnabled = audible
         }
         if audible { silencedCopies.remove(key) } else { silencedCopies.insert(key) }

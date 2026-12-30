@@ -125,6 +125,29 @@ enum WebWallpaperAudioGain {
         } catch (_) {}
       };
 
+      const syncContextPlayback = (ctx, state) => {
+        if (!ctx || !state || ctx.state === "closed") return;
+        if (effectiveGain === 0) {
+          if (!state.suspendedByHost && ctx.state !== "suspended") {
+            state.suspendedByHost = true;
+            if (typeof state.nativeSuspend === "function") {
+              try {
+                const promise = state.nativeSuspend.call(ctx);
+                if (promise && typeof promise.catch === "function") promise.catch(() => {});
+              } catch (_) {}
+            }
+          }
+        } else if (state.suspendedByHost) {
+          state.suspendedByHost = false;
+          if (typeof state.nativeResume === "function") {
+            try {
+              const promise = state.nativeResume.call(ctx);
+              if (promise && typeof promise.catch === "function") promise.catch(() => {});
+            } catch (_) {}
+          }
+        }
+      };
+
       const applyGainToAllContexts = () => {
         const master = desiredMasterGain();
         const mediaBypass = desiredMediaBypassGain();
@@ -141,8 +164,88 @@ enum WebWallpaperAudioGain {
           }
           setGainValue(state.masterGain, master);
           setGainValue(state.mediaBypassGain, mediaBypass);
+          syncContextPlayback(ctx, state);
         }
       };
+
+      const NativeHTMLAudioElement = window.HTMLAudioElement;
+      const NativeHTMLVideoElement = window.HTMLVideoElement;
+      const NativeMediaProto = window.HTMLMediaElement && window.HTMLMediaElement.prototype;
+      const nativeMediaPlay = NativeMediaProto && NativeMediaProto.play;
+      const nativeMediaPause = NativeMediaProto && NativeMediaProto.pause;
+      const audioElementRefs = new Set();
+      const trackedAudioElements = new WeakSet();
+      const hostPausedAudio = new WeakSet();
+
+      const isAudioOnlyElement = el =>
+        Boolean(
+          el &&
+          typeof NativeHTMLAudioElement === "function" &&
+          el instanceof NativeHTMLAudioElement &&
+          !(typeof NativeHTMLVideoElement === "function" && el instanceof NativeHTMLVideoElement)
+        );
+
+      const trackAudioElement = el => {
+        if (!isAudioOnlyElement(el) || trackedAudioElements.has(el)) return;
+        trackedAudioElements.add(el);
+        audioElementRefs.add(makeRef(el));
+      };
+
+      const syncAudioElements = () => {
+        if (typeof nativeMediaPlay !== "function" || typeof nativeMediaPause !== "function") return;
+        if (effectiveGain === 0) {
+          try {
+            const list = document.querySelectorAll("audio");
+            for (let i = 0; i < list.length; i++) trackAudioElement(list[i]);
+          } catch (_) {}
+        }
+        for (const ref of Array.from(audioElementRefs)) {
+          const el = ref.deref();
+          if (!el) {
+            audioElementRefs.delete(ref);
+            continue;
+          }
+          if (effectiveGain === 0) {
+            if (!el.paused) {
+              hostPausedAudio.add(el);
+              try { nativeMediaPause.call(el); } catch (_) {}
+            }
+          } else if (hostPausedAudio.has(el)) {
+            hostPausedAudio.delete(el);
+            try {
+              const promise = nativeMediaPlay.call(el);
+              if (promise && typeof promise.catch === "function") promise.catch(() => {});
+            } catch (_) {}
+          }
+        }
+      };
+
+      if (NativeMediaProto && typeof nativeMediaPlay === "function" && !nativeMediaPlay.__mweWrapped) {
+        const wrappedPlay = function play() {
+          if (isAudioOnlyElement(this)) {
+            trackAudioElement(this);
+            if (effectiveGain === 0) {
+              hostPausedAudio.add(this);
+              return Promise.resolve();
+            }
+            hostPausedAudio.delete(this);
+          }
+          return nativeMediaPlay.apply(this, arguments);
+        };
+        Object.defineProperty(wrappedPlay, "__mweWrapped", { value: true });
+        NativeMediaProto.play = wrappedPlay;
+      }
+
+      if (NativeMediaProto && typeof nativeMediaPause === "function" && !nativeMediaPause.__mweWrapped) {
+        const wrappedPause = function pause() {
+          if (isAudioOnlyElement(this)) {
+            hostPausedAudio.delete(this);
+          }
+          return nativeMediaPause.apply(this, arguments);
+        };
+        Object.defineProperty(wrappedPause, "__mweWrapped", { value: true });
+        NativeMediaProto.pause = wrappedPause;
+      }
 
       const propagateToChildFrames = () => {
         const count = window.frames ? window.frames.length : 0;
@@ -366,6 +469,9 @@ enum WebWallpaperAudioGain {
             realDestination,
             masterGain,
             mediaBypassGain,
+            nativeSuspend: ctx.__mweNativeSuspend || (typeof ctx.suspend === "function" ? ctx.suspend : null),
+            nativeResume: ctx.__mweNativeResume || (typeof ctx.resume === "function" ? ctx.resume : null),
+            suspendedByHost: false,
             mediaSources: new WeakSet(),
             hasMediaSource: false,
             incoming: new WeakMap(),
@@ -377,6 +483,7 @@ enum WebWallpaperAudioGain {
           };
           contextStates.set(ctx, state);
           liveContextRefs.add(ref);
+          if (effectiveGain === 0) syncContextPlayback(ctx, state);
         } catch (_) {}
         return ctx;
       };
@@ -513,6 +620,44 @@ enum WebWallpaperAudioGain {
 
       const patchPrototype = proto => {
         if (!proto) return;
+        if (typeof proto.suspend === "function" && !proto.suspend.__mweWrapped) {
+          const nativeSuspend = proto.suspend;
+          Object.defineProperty(proto, "__mweNativeSuspend", {
+            value: nativeSuspend,
+            configurable: false,
+            enumerable: false,
+            writable: false,
+          });
+          const wrappedSuspend = function suspend() {
+            const state = contextStates.get(this);
+            if (state) state.suspendedByHost = false;
+            return nativeSuspend.apply(this, arguments);
+          };
+          Object.defineProperty(wrappedSuspend, "__mweWrapped", { value: true });
+          proto.suspend = wrappedSuspend;
+        }
+        if (typeof proto.resume === "function" && !proto.resume.__mweWrapped) {
+          const nativeResume = proto.resume;
+          Object.defineProperty(proto, "__mweNativeResume", {
+            value: nativeResume,
+            configurable: false,
+            enumerable: false,
+            writable: false,
+          });
+          const wrappedResume = function resume() {
+            const state = contextStates.get(this);
+            if (state) {
+              if (effectiveGain === 0) {
+                state.suspendedByHost = true;
+                return Promise.resolve();
+              }
+              state.suspendedByHost = false;
+            }
+            return nativeResume.apply(this, arguments);
+          };
+          Object.defineProperty(wrappedResume, "__mweWrapped", { value: true });
+          proto.resume = wrappedResume;
+        }
         if (typeof proto.createMediaElementSource === "function" && !proto.createMediaElementSource.__mweWrapped) {
           const nativeCreateMediaElementSource = proto.createMediaElementSource;
           const wrappedCreate = function createMediaElementSource(mediaElement) {
@@ -578,6 +723,7 @@ enum WebWallpaperAudioGain {
           effectiveGain = nextGain;
           mediaScaledByHost = nextScaled;
           applyGainToAllContexts();
+          syncAudioElements();
           propagateToChildFrames();
         },
         getGain() {
@@ -607,6 +753,7 @@ enum WebWallpaperAudioGain {
             mediaBypassGain: state.mediaBypassGain.gain.value,
             effectiveGain,
             mediaScaledByHost,
+            suspendedByHost: state.suspendedByHost,
           };
         },
         inspectNodeRoute(node) {

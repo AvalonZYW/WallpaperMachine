@@ -53,6 +53,8 @@ public:
     void UnMountAll();
     void Play();
     void Pause();
+    // True while the output device is initialized (holds a Core Audio handle).
+    bool OutputInitialized() const;
     // True while the output device is started (IO running).
     bool OutputStarted() const;
     // How many times the output device has started, so a start that was stopped again

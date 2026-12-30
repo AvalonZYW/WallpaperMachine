@@ -407,4 +407,66 @@ final class WebWallpaperAudioGainTests: XCTestCase {
         XCTAssertEqual(result["mediaScaledByHost"] as? Bool, false)
         XCTAssertEqual(try XCTUnwrap(result["routeGain"] as? Double), 0.5, accuracy: 0.001)
     }
+
+    /// Muting suspends realtime `AudioContext`s so WebKit releases CoreAudio output, blocks
+    /// page `resume()` while muted, and resumes only host-suspended contexts on unmute
+    /// without disturbing explicitly suspended contexts or `OfflineAudioContext`.
+    func testMutingSuspendsAudioContextAndUnmutingResumesOnlyHostSuspendedContexts() async throws {
+        let webView = try await makeWebView(initialGain: 0.5, mediaScaledByHost: true)
+        let result = try await evaluateDict(
+            webView,
+            """
+            const ctx = new window.AudioContext();
+            const manual = new window.AudioContext();
+            await manual.suspend();
+
+            window.__mweAudioGain.setGain(0, true);
+            await new Promise(resolve => setTimeout(resolve, 25));
+            const mutedState = window.__mweAudioGain.inspectContext(ctx);
+            const mutedManual = window.__mweAudioGain.inspectContext(manual);
+            const ctxStateWhileMuted = ctx.state;
+
+            await ctx.resume();
+            const ctxStateAfterResumeWhileMuted = ctx.state;
+            const mutedStateAfterResume = window.__mweAudioGain.inspectContext(ctx);
+
+            window.__mweAudioGain.setGain(0.5, true);
+            await new Promise(resolve => setTimeout(resolve, 25));
+            const restoredState = window.__mweAudioGain.inspectContext(ctx);
+            const restoredManual = window.__mweAudioGain.inspectContext(manual);
+            const manualStateAfterUnmute = manual.state;
+
+            const OfflineCtor = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+            const offline = new OfflineCtor(1, 128, 44100);
+            const src = offline.createConstantSource();
+            src.offset.value = 0.7;
+            src.connect(offline.destination);
+            src.start(0);
+            const rendered = await offline.startRendering();
+            const offlineSample = rendered.getChannelData(0)[32];
+
+            await ctx.close();
+            await manual.close();
+            return {
+              mutedByHost: mutedState.suspendedByHost,
+              ctxStateWhileMuted,
+              ctxStateAfterResumeWhileMuted,
+              stillMutedByHost: mutedStateAfterResume.suspendedByHost,
+              manualMutedByHost: mutedManual.suspendedByHost,
+              restoredByHost: restoredState.suspendedByHost,
+              restoredManualByHost: restoredManual.suspendedByHost,
+              manualStateAfterUnmute,
+              offlineSample,
+            };
+            """)
+
+        XCTAssertEqual(result["mutedByHost"] as? Bool, true)
+        XCTAssertEqual(result["ctxStateWhileMuted"] as? String, "suspended")
+        XCTAssertEqual(result["ctxStateAfterResumeWhileMuted"] as? String, "suspended")
+        XCTAssertEqual(result["stillMutedByHost"] as? Bool, true)
+        XCTAssertEqual(result["restoredByHost"] as? Bool, false)
+        XCTAssertEqual(result["restoredManualByHost"] as? Bool, false)
+        XCTAssertEqual(result["manualStateAfterUnmute"] as? String, "suspended")
+        XCTAssertEqual(try XCTUnwrap(result["offlineSample"] as? Double), 0.7, accuracy: 0.01)
+    }
 }

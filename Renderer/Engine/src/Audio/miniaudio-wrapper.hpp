@@ -57,16 +57,11 @@ public:
 public:
     // Output IO runs only while it can be heard: at least one channel is
     // mounted, playback is running, output is not muted, and volume is above 0.
-    // The device is initialized lazily by the first MountChannel and kept
-    // initialized so a resume is only ma_device_start. Start/stop happen on
-    // control threads, never inside data_callback. A stopped device on the
-    // default output stays in miniaudio's Core Audio default-device tracking
-    // list and is re-initialized on a default-device change even while stopped,
-    // so a later start plays on the new default.
-    //
-    // The callback already produced silence without draining channels while
-    // paused, muted, or at zero volume, so stopping the device instead is
-    // output-identical and avoids keeping Core Audio output active for silence.
+    // The device is initialized lazily only when output is actually wanted and
+    // uninitialized again whenever playback pauses, mutes, drops to zero
+    // volume, or unmounts all channels, so Core Audio output handles and
+    // default-device listeners are completely released while silent.
+    // Start/stop/init/uninit happen on control threads, never inside data_callback.
     bool IsInited() const { return m_device.state.value != ma_device_state_uninitialized; }
     bool IsStarted() const { return ma_device_is_started(&m_device); }
     // How many times output has started; a start that failed is not counted.
@@ -101,11 +96,8 @@ public:
     }
     void MountChannel(std::shared_ptr<Channel> chn) {
         std::lock_guard<std::mutex> control { m_control_mutex };
-        if (! IsInited()) InitLocked({});
         if (chn) {
-            // The stream learns the layout before the mix can read it; a device that did
-            // not open reports zeros, which keeps the stream from starting.
-            chn->PassDeviceDesc(GetDesc());
+            if (IsInited()) chn->PassDeviceDesc(GetDesc());
             std::unique_lock<std::mutex> lock { m_mutex };
             m_channels.push_back(std::move(chn));
         }
@@ -144,13 +136,13 @@ private:
         }
         UnmountAllLocked();
         ma_device_uninit(&m_device); // always do it
+        m_device = {};
     }
     void UnmountAllLocked() {
         std::unique_lock<std::mutex> lock { m_mutex };
         m_channels.clear();
     }
     void UpdateOutputLocked() {
-        if (! IsInited()) return;
         bool has_channels = false;
         {
             std::unique_lock<std::mutex> lock { m_mutex };
@@ -159,16 +151,37 @@ private:
         const bool want = has_channels && m_running.load(std::memory_order_relaxed) &&
                           ! m_muted.load(std::memory_order_relaxed) &&
                           m_volume.load(std::memory_order_acquire) > 0.0f;
-        const bool started = IsStarted();
-        if (want && ! started) {
-            if (ma_device_start(&m_device) != MA_SUCCESS) {
-                LOG_ERROR("can't start sound device");
-            } else {
-                m_starts.fetch_add(1, std::memory_order_relaxed);
+        if (want) {
+            if (! IsInited()) {
+                InitLocked({});
+                if (! IsInited()) return;
+                std::vector<std::shared_ptr<Channel>> channels;
+                {
+                    std::unique_lock<std::mutex> lock { m_mutex };
+                    channels = m_channels;
+                }
+                const DeviceDesc desc = GetDesc();
+                for (const auto& chn : channels) {
+                    if (chn) chn->PassDeviceDesc(desc);
+                }
             }
-        } else if (! want && started) {
-            if (ma_device_stop(&m_device) != MA_SUCCESS) {
-                LOG_ERROR("can't stop sound device");
+            if (! IsStarted()) {
+                if (ma_device_start(&m_device) != MA_SUCCESS) {
+                    LOG_ERROR("can't start sound device");
+                } else {
+                    m_starts.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        } else if (IsInited()) {
+            std::vector<std::shared_ptr<Channel>> channels;
+            {
+                std::unique_lock<std::mutex> lock { m_mutex };
+                channels = m_channels;
+            }
+            ma_device_uninit(&m_device);
+            m_device = {};
+            for (const auto& chn : channels) {
+                if (chn) chn->PassDeviceDesc({ 0, 0 });
             }
         }
     }

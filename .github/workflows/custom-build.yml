@@ -1,0 +1,94 @@
+name: Custom Patched Build
+
+on:
+  push:
+    branches:
+      - fix/silent-airpods-switching
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-audio:
+    name: Audio & video regression tests (macOS 26)
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: ./.github/actions/prepare-build
+        with:
+          save-object-cache: "false"
+
+      - name: Build renderer and bridge
+        run: python3 scripts/build.py --renderer-only
+
+      - name: Renderer regression checks
+        run: python3 scripts/check_renderer.py --allow-missing-gpu --allow-imprecise-timers
+
+      - name: Audio, web, and preview unit tests
+        run: |
+          python3 scripts/test.py --serial \
+            --only WebWallpaperAudioGainTests \
+            --only WebWallpaperAudioOutputTests \
+            --only VideoWallpaperPreviewSurfaceTests \
+            --only NativeVideoPlaybackFailureTests
+
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-audio-logs-${{ github.run_id }}
+          path: |
+            artifacts/build/
+            artifacts/tests/
+            artifacts/renderer/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  build-release:
+    name: Build patched Release DMG & app (macOS 26)
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: ./.github/actions/prepare-build
+        with:
+          save-object-cache: "false"
+
+      - name: Build Release app
+        run: python3 scripts/build.py --configuration Release
+
+      - name: Package ad-hoc signed DMG
+        run: python3 scripts/package.py --configuration Release
+
+      - name: Collect downloadable artifacts
+        run: |
+          mkdir -p artifacts/dist
+          cp build/Build/Products/Release/WallpaperMachine-*.dmg artifacts/dist/
+          cp build/Build/Products/Release/WallpaperMachine-*.dmg.sha256 artifacts/dist/
+          ditto -c -k --sequesterRsrc --keepParent build/Build/Products/Release/WallpaperMachine.app artifacts/dist/WallpaperMachine-patched-arm64.app.zip
+          ls -lh artifacts/dist/
+
+      - name: Upload patched macOS build
+        uses: actions/upload-artifact@v7
+        with:
+          name: wallpapermachine-patched-macos
+          path: artifacts/dist/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-release-logs-${{ github.run_id }}
+          path: artifacts/build/
+          if-no-files-found: ignore
+          retention-days: 14
