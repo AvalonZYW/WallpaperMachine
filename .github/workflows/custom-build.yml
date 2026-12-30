@@ -10,60 +10,68 @@ permissions:
   contents: read
 
 jobs:
-  test-audio:
-    name: Audio & video regression tests (macOS 26)
-    runs-on: macos-26
-    timeout-minutes: 90
+  app-icon:
+    name: Compile app icon (macOS 26 Intel)
+    runs-on: macos-26-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Compile app icon
+        run: |
+          set -euo pipefail
+          xcode="$(ls -d /Applications/Xcode_26*.app | grep -iv beta | sort -V | tail -n 1)"
+          sudo xcode-select -s "${xcode}"
+          python3 scripts/build.py --compile-app-icon "${RUNNER_TEMP}/app-icon"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: app-icon-${{ github.run_id }}
+          path: ${{ runner.temp }}/app-icon/
+          if-no-files-found: error
+          retention-days: 7
+
+  build-and-test:
+    name: Test & build patched Release DMG (macOS 15 arm64)
+    needs: app-icon
+    runs-on: macos-15
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
+      - uses: actions/download-artifact@v8
+        with:
+          name: app-icon-${{ github.run_id }}
+          path: ${{ runner.temp }}/app-icon
+
       - uses: ./.github/actions/prepare-build
         with:
           save-object-cache: "false"
 
-      - name: Build renderer and bridge
-        run: python3 scripts/build.py --renderer-only
+      - name: Build Release app with compiled icon
+        run: python3 scripts/build.py --configuration Release --app-icon "${RUNNER_TEMP}/app-icon"
 
-      - name: Renderer regression checks
+      - name: Renderer C++ audio regression tests
         run: python3 scripts/check_renderer.py --allow-missing-gpu --allow-imprecise-timers
 
-      - name: Audio, web, and preview unit tests
+      - name: Audio, web, and preview Swift unit tests
         run: |
-          python3 scripts/test.py --serial \
-            --only WebWallpaperAudioGainTests \
-            --only WebWallpaperAudioOutputTests \
-            --only VideoWallpaperPreviewSurfaceTests \
-            --only NativeVideoPlaybackFailureTests
-
-      - name: Upload failure logs
-        if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: test-audio-logs-${{ github.run_id }}
-          path: |
-            artifacts/build/
-            artifacts/tests/
-            artifacts/renderer/
-          if-no-files-found: ignore
-          retention-days: 14
-
-  build-release:
-    name: Build patched Release DMG & app (macOS 26)
-    runs-on: macos-26
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - uses: ./.github/actions/prepare-build
-        with:
-          save-object-cache: "false"
-
-      - name: Build Release app
-        run: python3 scripts/build.py --configuration Release
+          set -euo pipefail
+          xcodebuild -project WallpaperMachine.xcodeproj \
+            -scheme WallpaperMachine \
+            -configuration Debug \
+            -derivedDataPath build \
+            -destination "platform=macOS,arch=arm64" \
+            EXCLUDED_SOURCE_FILE_NAMES=AppIcon.icon \
+            ASSETCATALOG_COMPILER_APPICON_NAME= \
+            -parallel-testing-enabled NO \
+            -only-testing:WallpaperMachineTests/WebWallpaperAudioGainTests \
+            -only-testing:WallpaperMachineTests/WebWallpaperAudioOutputTests \
+            -only-testing:WallpaperMachineTests/VideoWallpaperPreviewSurfaceTests \
+            -only-testing:WallpaperMachineTests/NativeVideoPlaybackFailureTests \
+            test
 
       - name: Package ad-hoc signed DMG
         run: python3 scripts/package.py --configuration Release
@@ -84,11 +92,14 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload build logs on failure
+      - name: Upload logs on failure
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: build-release-logs-${{ github.run_id }}
-          path: artifacts/build/
+          name: build-and-test-logs-${{ github.run_id }}
+          path: |
+            artifacts/build/
+            artifacts/tests/
+            artifacts/renderer/
           if-no-files-found: ignore
           retention-days: 14
